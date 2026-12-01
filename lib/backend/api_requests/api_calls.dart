@@ -1601,7 +1601,7 @@ class EstimateFareCall {
     required double pickupLng,
     required double dropLat,
     required double dropLng,
-    required int adminVehicleId,
+    int? adminVehicleId,
     String? token,
   }) async {
     return ApiManager.instance.makeApiCall(
@@ -1618,7 +1618,7 @@ class EstimateFareCall {
         'pickup_lng': pickupLng,
         'drop_lat': dropLat,
         'drop_lng': dropLng,
-        'admin_vehicle_id': adminVehicleId,
+        if (adminVehicleId != null) 'admin_vehicle_id': adminVehicleId,
       }),
       bodyType: BodyType.JSON,
       returnBody: true,
@@ -1630,12 +1630,16 @@ class EstimateFareCall {
       castToType<double>(getJsonField(r, r'$.data.distance_km'));
   static int? durationMin(dynamic r) =>
       castToType<int>(getJsonField(r, r'$.data.duration_min'));
+  static String? routeQuoteToken(dynamic r) =>
+      castToType<String>(getJsonField(r, r'$.data.route_quote_token'));
   static double? estimatedFare(dynamic r) =>
       castToType<double>(getJsonField(r, r'$.data.estimated_fare'));
   static double? surgeMultiplier(dynamic r) =>
       castToType<double>(getJsonField(r, r'$.data.surge_multiplier'));
   static double? baseFare(dynamic r) =>
       castToType<double>(getJsonField(r, r'$.data.base_fare'));
+  static List? quotes(dynamic r) =>
+      getJsonField(r, r'$.data.quotes', true) as List?;
 }
 
 /// GET /api/location/surge-multiplier?lat=&lng=
@@ -1886,6 +1890,7 @@ class CreateRideCall {
     int?
         coinsToUse, // Referral coins; backend: multiple of 10, 10 coins = ₹1 discount
     bool? autoApplyBestVoucher,
+    String? routeQuoteToken,
     int? userWalletVoucherId,
   }) async {
     const int maxRetries = 3;
@@ -1911,6 +1916,8 @@ class CreateRideCall {
         "admin_vehicle_id": adminVehicleId, // Sending INT
         "estimated_fare": estimatedFare ?? "0",
         "payment_method": paymentMethod,
+        if (routeQuoteToken != null && routeQuoteToken.isNotEmpty)
+          "route_quote_token": routeQuoteToken,
       };
       final statusForApi = _createRideStatusForApi(rideStatus);
       if (statusForApi != null) {

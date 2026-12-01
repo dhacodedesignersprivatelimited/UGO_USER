@@ -135,8 +135,9 @@ class RideChatService {
 
     _socket?.dispose();
     _socket = IO.io(
-      AppConfig.baseApiUrl,
+      AppConfig.socketUrl,
       IO.OptionBuilder()
+          .setPath(AppConfig.socketPath)
           .setTransports(['websocket', 'polling'])
           .disableAutoConnect()
           .enableReconnection()

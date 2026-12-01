@@ -1,4 +1,3 @@
-import 'dart:math';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/index.dart';
 import '/backend/api_requests/api_calls.dart';
@@ -6,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'driver_details_model.dart';
 import 'package:geolocator/geolocator.dart';
-import '/services/route_distance_service.dart';
 export 'driver_details_model.dart';
 
 class DriverDetailsWidget extends StatefulWidget {
@@ -50,6 +48,9 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
   int _selectedTip = 0;
   double _calculatedDistanceKm = 0;
   double _calculatedFare = 0;
+  String? _fareRouteQuoteToken;
+  String? _fareLoadError;
+  bool _isCalculatingFare = true;
   int? _rideId;
 
   // Computed total
@@ -138,6 +139,7 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
         dropLongitude: FFAppState().dropLongitude!,
         adminVehicleId: widget.vehicleType ?? 1,
         estimatedFare: totalAmount.toStringAsFixed(2),
+        routeQuoteToken: _fareRouteQuoteToken,
         rideStatus: 'started', // Create with started since driver is assigned
         driverId: widget.driverId,
         paymentType: 'cash', // Scan booking: cash only
@@ -227,44 +229,63 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
     final lon2 = appState.dropLongitude;
 
     if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) {
-      debugPrint('❌ Still missing coordinates for calculation.');
+      _setFareLoadError(
+          'Pickup or destination is missing. Please select the route again.');
       return;
     }
 
-    // 2. Calculate Road Distance using Google Directions
-    final distance = await RouteDistanceService().getDrivingDistanceKm(
-          originLat: lat1,
-          originLng: lon1,
-          destLat: lat2,
-          destLng: lon2,
-        ) ??
-        calculateDistance(
-            lat1, lon1, lat2, lon2); // Fallback to Haversine if API fails
+    final adminVehicleId = widget.vehicleType;
+    if (adminVehicleId == null || adminVehicleId <= 0) {
+      _setFareLoadError(
+          'Could not identify this driver’s vehicle. Please scan the driver QR again.');
+      return;
+    }
 
-    // 3. Pricing Logic (Robust Fallback)
-    // Prioritize widget params passed from QR scan, fallback to defaults
-    final baseKmStart = widget.baseKmStart ?? 1.0;
-    final baseKmEnd = widget.baseKmEnd ?? 5.0;
-    final baseFare = widget.baseFare ?? 50.0;
-    final pricePerKm = widget.pricePerKm ?? 15.0;
+    try {
+      final response = await EstimateFareCall.call(
+        pickupLat: lat1,
+        pickupLng: lon1,
+        dropLat: lat2,
+        dropLng: lon2,
+        adminVehicleId: adminVehicleId,
+        token: appState.accessToken,
+      );
+      if (!response.succeeded) {
+        throw Exception(
+          getJsonField(response.jsonBody, r'$.message')?.toString() ??
+              'Could not get the current fare from the server.',
+        );
+      }
 
-    // 4. Calculate Fare
-    final fare = _calculateTierFare(
-      distanceKm: distance,
-      baseKmStart: baseKmStart,
-      baseKmEnd: baseKmEnd,
-      baseFare: baseFare,
-      pricePerKm: pricePerKm,
-    );
+      final distance = EstimateFareCall.distanceKm(response.jsonBody);
+      final fare = EstimateFareCall.estimatedFare(response.jsonBody);
+      if (distance == null || distance <= 0 || fare == null || fare <= 0) {
+        throw Exception(
+            'The server returned an invalid route fare. Please try again.');
+      }
 
-    if (mounted) {
+      if (!mounted) return;
       setState(() {
         _calculatedDistanceKm = distance;
         _calculatedFare = fare;
+        _fareRouteQuoteToken =
+            EstimateFareCall.routeQuoteToken(response.jsonBody);
+        _fareLoadError = null;
+        _isCalculatingFare = false;
       });
       debugPrint(
-          '✅ Road Distance: ${distance.toStringAsFixed(2)} km, Fare: ₹${fare.toStringAsFixed(2)}');
+          '✅ Server route quote: ${distance.toStringAsFixed(2)} km, Fare: ₹${fare.toStringAsFixed(2)}');
+    } catch (e) {
+      _setFareLoadError(e.toString().replaceFirst('Exception: ', ''));
     }
+  }
+
+  void _setFareLoadError(String message) {
+    if (!mounted) return;
+    setState(() {
+      _fareLoadError = message;
+      _isCalculatingFare = false;
+    });
   }
 
   // --- Helper: Fetch Location if missing ---
@@ -290,45 +311,9 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
     }
   }
 
-  // --- Helper: Distance Math ---
-  double calculateDistance(double lat1, double lon1, double lat2, double lon2) {
-    const double earthRadius = 6371; // Radius of earth in km
-    double dLat = (lat2 - lat1) * (pi / 180);
-    double dLon = (lon2 - lon1) * (pi / 180);
-
-    double a = sin(dLat / 2) * sin(dLat / 2) +
-        cos(lat1 * (pi / 180)) *
-            cos(lat2 * (pi / 180)) *
-            sin(dLon / 2) *
-            sin(dLon / 2);
-
-    double c = 2 * asin(sqrt(a));
-    return earthRadius * c;
-  }
-
   static String _formatDistance(double? km) {
     if (km == null) return '--';
     return km < 1 ? '${(km * 1000).round()}m' : '${km.toStringAsFixed(1)}Km';
-  }
-
-  // --- Helper: Fare Math ---
-  double _calculateTierFare({
-    required double distanceKm,
-    required double baseKmStart,
-    required double baseKmEnd,
-    required double baseFare,
-    required double pricePerKm,
-  }) {
-    if (distanceKm <= 0) return 0;
-
-    // Flat rate for initial KMs
-    if (distanceKm <= baseKmEnd) {
-      return baseFare;
-    }
-
-    // Additional fare for extra KMs
-    final extraKm = distanceKm - baseKmEnd;
-    return baseFare + (extraKm * pricePerKm);
   }
 
   void _showError(String message) {
@@ -377,6 +362,11 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
   /// On tap Continue/START RIDE: create ride with status started, then go to tracking
   Future<void> _confirmBooking() async {
     if (isLoadingRide) return;
+    if (_isCalculatingFare || _fareLoadError != null || _calculatedFare <= 0) {
+      _showError(_fareLoadError ??
+          'Please wait while the server calculates the fare.');
+      return;
+    }
 
     setState(() => isLoadingRide = true);
 
@@ -554,10 +544,29 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
 
                           // Trip Details
                           _buildDetailRow('Destination', displayDropLoc),
-                          _buildDetailRow('Distance',
-                              _formatDistance(_calculatedDistanceKm)),
-                          _buildDetailRow('Est. Fare',
-                              '₹${_calculatedFare.toStringAsFixed(0)}'),
+                          _buildDetailRow(
+                              'Distance',
+                              _isCalculatingFare
+                                  ? 'Calculating…'
+                                  : _formatDistance(_calculatedDistanceKm)),
+                          _buildDetailRow(
+                              'Est. Fare',
+                              _isCalculatingFare
+                                  ? 'Calculating…'
+                                  : _fareLoadError != null
+                                      ? 'Unavailable'
+                                      : '₹${_calculatedFare.toStringAsFixed(0)}'),
+                          if (_fareLoadError != null)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Text(
+                                _fareLoadError!,
+                                style: GoogleFonts.poppins(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
 
                           const SizedBox(height: 20),
 
@@ -656,14 +665,19 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
                       child: SizedBox(
                         height: 56,
                         child: ElevatedButton(
-                          onPressed: isLoadingRide ? null : _confirmBooking,
+                          onPressed: isLoadingRide ||
+                                  _isCalculatingFare ||
+                                  _fareLoadError != null ||
+                                  _calculatedFare <= 0
+                              ? null
+                              : _confirmBooking,
                           style: ElevatedButton.styleFrom(
                             backgroundColor: const Color(0xFFFF7B10),
                             shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(12)),
                             elevation: 4,
                           ),
-                          child: isLoadingRide
+                          child: isLoadingRide || _isCalculatingFare
                               ? const SizedBox(
                                   width: 24,
                                   height: 24,

@@ -166,44 +166,62 @@ class _OtpverificationWidgetState extends State<OtpverificationWidget> {
                     ),
                   ),
                   const SizedBox(height: 40),
-                  PinCodeTextField(
-                    autoDisposeControllers: false,
-                    appContext: context,
-                    length: 6,
-                    textStyle: FlutterFlowTheme.of(context).bodyLarge.override(
-                          font: GoogleFonts.inter(),
-                          color: Colors.black,
-                          fontSize: 20.0,
-                          fontWeight: FontWeight.w600,
-                        ),
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    enableActiveFill: true,
-                    autoFocus: true,
-                    focusNode: _model.pinCodeFocusNode,
-                    enablePinAutofill: true,
-                    errorTextSpace: 16.0,
-                    showCursor: true,
-                    cursorColor: const Color(0xFFFF7B10),
-                    obscureText: false,
-                    keyboardType: TextInputType.number,
-                    pinTheme: PinTheme(
-                      fieldHeight: 50.0,
-                      fieldWidth: 50.0,
-                      borderWidth: 1.5,
-                      borderRadius: BorderRadius.circular(12.0),
-                      shape: PinCodeFieldShape.box,
-                      activeColor: const Color(0xFFFF7B10),
-                      inactiveColor: Colors.grey[300]!,
-                      selectedColor: const Color(0xFFFF7B10),
-                      activeFillColor: Colors.white,
-                      inactiveFillColor: Colors.grey[50]!,
-                      selectedFillColor: Colors.white,
+                  SizedBox(
+                    width: double.infinity,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        // Use the row's actual available width (not the full
+                        // screen width) so the six fields also fit in narrow
+                        // windows and split-screen layouts. Keep spare room
+                        // for fractional-pixel rounding by Row.
+                        final otpFieldWidth =
+                            ((constraints.maxWidth - 12.0) / 6)
+                                .clamp(28.0, 50.0)
+                                .toDouble();
+
+                        return PinCodeTextField(
+                          autoDisposeControllers: false,
+                          appContext: context,
+                          length: 6,
+                          textStyle:
+                              FlutterFlowTheme.of(context).bodyLarge.override(
+                                    font: GoogleFonts.inter(),
+                                    color: Colors.black,
+                                    fontSize: 20.0,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                          enableActiveFill: true,
+                          autoFocus: true,
+                          focusNode: _model.pinCodeFocusNode,
+                          enablePinAutofill: true,
+                          errorTextSpace: 16.0,
+                          showCursor: true,
+                          cursorColor: const Color(0xFFFF7B10),
+                          obscureText: false,
+                          keyboardType: TextInputType.number,
+                          pinTheme: PinTheme(
+                            fieldHeight: 50.0,
+                            fieldWidth: otpFieldWidth,
+                            fieldOuterPadding: EdgeInsets.zero,
+                            borderWidth: 1.5,
+                            borderRadius: BorderRadius.circular(12.0),
+                            shape: PinCodeFieldShape.box,
+                            activeColor: const Color(0xFFFF7B10),
+                            inactiveColor: Colors.grey[300]!,
+                            selectedColor: const Color(0xFFFF7B10),
+                            activeFillColor: Colors.white,
+                            inactiveFillColor: Colors.grey[50]!,
+                            selectedFillColor: Colors.white,
+                          ),
+                          controller: _model.pinCodeController,
+                          onChanged: (_) {},
+                          autovalidateMode: AutovalidateMode.onUserInteraction,
+                          validator: _model.pinCodeControllerValidator
+                              .asValidator(context),
+                        );
+                      },
                     ),
-                    controller: _model.pinCodeController,
-                    onChanged: (_) {},
-                    autovalidateMode: AutovalidateMode.onUserInteraction,
-                    validator:
-                        _model.pinCodeControllerValidator.asValidator(context),
                   ),
                   const SizedBox(height: 20),
                   Align(
@@ -326,7 +344,8 @@ class _OtpverificationWidgetState extends State<OtpverificationWidget> {
                         // Network error or server error
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
-                            content: Text('Something went wrong. Please try again.'),
+                            content:
+                                Text('Something went wrong. Please try again.'),
                             backgroundColor: Colors.red,
                           ),
                         );

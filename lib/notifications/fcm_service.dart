@@ -10,7 +10,6 @@ import '/app_state.dart';
 import '/backend/api_requests/api_calls.dart';
 import '/ride_request/ride_request_screen.dart';
 import '/flutter_flow/nav/nav.dart';
-import '/ridecomplete/ridecomplete_widget.dart';
 import 'ride_chat_in_app_banner.dart';
 
 /// Background message handler - MUST be top-level function.
@@ -44,7 +43,7 @@ const _kRideEventTypes = {
   'ontrip',
 };
 
-/// Completion types that should open Ride Complete.
+/// Completion types that should open the active ride flow, which presents rating in its sheet.
 const _kCompletedTypes = {'completed', 'complete'};
 
 /// Backend `rideChatPush.service` sends `data.type = ride_chat`.
@@ -74,7 +73,7 @@ void _handleRideNotification(
 ) {
   if (_kCompletedTypes.contains(eventType)) {
     router.goNamed(
-      RidecompleteWidget.routeName,
+      RideRequestScreen.routeName,
       queryParameters: {'rideId': rideId.toString()},
     );
     return;

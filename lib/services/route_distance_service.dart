@@ -17,6 +17,7 @@ class RouteDistanceService {
       final String url = 'https://maps.googleapis.com/maps/api/directions/json?'
           'origin=$originLat,$originLng'
           '&destination=$destLat,$destLng'
+          '&mode=driving'
           '&key=${AppConfig.googleMapsApiKey}';
 
       final response = await http.get(Uri.parse(url));

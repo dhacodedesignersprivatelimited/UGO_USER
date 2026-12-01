@@ -19,12 +19,14 @@ export 'auto_book_model.dart';
 import '/components/searching_ride_component.dart';
 import '/components/driver_details_component.dart';
 import '/components/ride_cancelled_component.dart';
+import '/components/ridecomplet_widget.dart';
 import '/ride_request/ride_location_patch_sheet.dart';
 import 'package:socket_io_client/socket_io_client.dart' as IO;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:geolocator/geolocator.dart';
 import '/ride_session.dart';
 import '/services/route_distance_service.dart';
+import '/core/app_config.dart';
 import 'package:go_router/go_router.dart';
 
 /// In-app ride request / trip UI. Prefer navigating via [RideRequestScreen.routeName];
@@ -91,6 +93,12 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
   int _totalDriversNotified = 0;
   double _estimatedFare = 0;
   double _extraFare = 0;
+
+  /// Backend `no_driver_found` socket (30s no-accept nudge).
+  String? _noDriverNudgeMessage;
+  double? _serverSuggestedExtra;
+
+  bool _completionSheetShown = false;
 
   // UI Status
   String _rideStatus = 'searching';
@@ -172,6 +180,19 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
 
   Future<void> _ensureTotalRoadDistance() async {
     if (_totalRoadDistanceKm != null) return;
+
+    // Ride details/socket payloads carry the server's booked route distance.
+    // Prefer it over recalculating a fresh Directions route after booking.
+    if (ridesCache.isNotEmpty) {
+      final bookedDistance = double.tryParse(
+        ridesCache.first['ride_distance_km']?.toString() ?? '',
+      );
+      if (bookedDistance != null && bookedDistance > 0) {
+        if (mounted) setState(() => _totalRoadDistanceKm = bookedDistance);
+        return;
+      }
+    }
+
     final appState = FFAppState();
 
     double? pLat = appState.pickupLatitude;
@@ -533,6 +554,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
     try {
       final url = 'https://maps.googleapis.com/maps/api/directions/json?'
           'origin=$fromLat,$fromLng&destination=$toLat,$toLng'
+          '&mode=driving'
           '&key=${AppConfig.googleMapsApiKey}';
       final response = await http.get(Uri.parse(url));
       if (response.statusCode != 200) return;
@@ -557,7 +579,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         roadDistance = (distanceMeters is num) ? distanceMeters / 1000.0 : null;
         etaText = leg['duration']?['text'] as String?;
 
-        if (_rideStatus == STATUS_SEARCHING || _totalRoadDistanceKm == null) {
+        if (_totalRoadDistanceKm == null) {
           final dLat = appState.dropLatitude ??
               (ridesCache.isNotEmpty
                   ? double.tryParse(
@@ -972,10 +994,11 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
       _disposeSocket();
       // 1. Initialize Socket
       socket = IO.io(
-        _baseUrl,
+        AppConfig.socketUrl,
         IO.OptionBuilder()
-            // Polling fallback: some mobile networks / proxies block the WebSocket
-            // upgrade, and websocket-only then never connected.
+            .setPath(AppConfig.socketPath)
+            // Keep polling as a fallback for mobile networks/proxies that block
+            // WebSocket upgrades, while preserving the TEST API socket path.
             .setTransports(['websocket', 'polling'])
             .disableAutoConnect()
             .enableForceNew()
@@ -1186,6 +1209,13 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         if (xf != null)
           _extraFare = double.tryParse(xf.toString()) ?? _extraFare;
 
+        final bookedDistance = double.tryParse(
+          updatedRide['ride_distance_km']?.toString() ?? '',
+        );
+        if (bookedDistance != null && bookedDistance > 0) {
+          _totalRoadDistanceKm = bookedDistance;
+        }
+
         // 2. OTP Extraction (sync to app state for Secure Ride Start UI)
         final incomingOtp = updatedRide['otp'] ??
             updatedRide['ride_otp'] ??
@@ -1370,6 +1400,8 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
   // ... (Keep existing Navigation & Fetch Driver logic) ...
   Future<void> _handleCompletedRideNavigation(
       Map<String, dynamic> rideData) async {
+    if (_completionSheetShown) return;
+    _completionSheetShown = true;
     _stopDistanceUpdateTimer();
     socket?.off("ride_updated");
     socket?.off('ride_location_updated');
@@ -1416,12 +1448,63 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
       }
     }
 
-    if (mounted) {
-      context.goNamed(
-        RidecompleteWidget.routeName,
-        queryParameters: {'rideId': widget.rideId.toString()},
-      );
-    }
+    if (!mounted) return;
+
+    final rawFare = rideData['estimated_fare'] ?? rideData['fare'];
+    final fareAmount = rawFare is num
+        ? rawFare
+        : num.tryParse(
+            rawFare?.toString().replaceAll(RegExp(r'[^\d.]'), '') ?? '');
+    final paymentMethodForSheet =
+        (rideData['payment_method'] ?? rideData['payment_type'] ?? 'cash')
+            .toString();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: SizedBox(
+          height: MediaQuery.sizeOf(sheetContext).height * 0.9,
+          child: Column(
+            children: [
+              const SizedBox(height: 14),
+              Container(
+                width: 42,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFDDDDDD),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Expanded(
+                child: RidecompletWidget(
+                  rideId: widget.rideId,
+                  userId: FFAppState().userid,
+                  paymentMethod: paymentMethodForSheet,
+                  fareAmount: fareAmount,
+                  pickupLocation: rideData['pickup_location_address'] ??
+                      rideData['pickup_address']?.toString(),
+                  dropoffLocation: rideData['drop_location_address'] ??
+                      rideData['drop_address']?.toString(),
+                  distance: rideData['ride_distance_km']?.toString() ??
+                      rideData['distance']?.toString(),
+                  duration: rideData['duration']?.toString(),
+                  fare: rawFare == null ? null : '₹$rawFare',
+                  driverDetails: RideSession().driverData,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _fetchDriverDetailsSync(dynamic driverId) async {
@@ -1549,6 +1632,8 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
           _userInitiatedCancel = false;
           _isRebooking = false;
           _searchSeconds = 0;
+          _noDriverNudgeMessage = null;
+          _serverSuggestedExtra = null;
           if (newFare != null) _estimatedFare = newFare;
           _extraFare = newExtra;
         });
@@ -1579,6 +1664,87 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
       }
     } catch (e) {
       print('❌ Error during rebooking: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('An error occurred during rebooking.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      setState(() => _isRebooking = false);
+    }
+  }
+
+  Future<void> _handleRebookWithExtra(int extraAmount) async {
+    if (_isRebooking) return;
+    setState(() => _isRebooking = true);
+
+    try {
+      final response = await RebookRideCall.call(
+        rideId: widget.rideId,
+        token: FFAppState().accessToken,
+        extraFare: extraAmount,
+      );
+
+      if (response.succeeded) {
+        final newRideId = RebookRideCall.newRideId(response.jsonBody);
+        final newFare =
+            RebookRideCall.estimatedFare(response.jsonBody) ?? _estimatedFare;
+        final newExtra = RebookRideCall.extraFareResponse(response.jsonBody) ??
+            extraAmount.toDouble();
+
+        if (mounted && newRideId != null && newRideId != widget.rideId) {
+          FFAppState().currentRideId = newRideId;
+          FFAppState().bookingInProgress = true;
+          context.pushReplacementNamed(
+            RideRequestScreen.routeName,
+            queryParameters: {
+              'rideId': '$newRideId',
+              if (_totalRoadDistanceKm != null)
+                'totalDistanceKm': _totalRoadDistanceKm!.toString(),
+              if (_liveEtaText != null && _liveEtaText!.trim().isNotEmpty)
+                'totalDuration': _liveEtaText!,
+            },
+          );
+          return;
+        }
+
+        if (!mounted) return;
+        setState(() {
+          _rideStatus = STATUS_SEARCHING;
+          _cancelledByDriver = false;
+          _userInitiatedCancel = false;
+          _isRebooking = false;
+          _searchSeconds = 0;
+          _declineCount = 0;
+          _totalDriversNotified = 0;
+          _estimatedFare = newFare;
+          _extraFare = newExtra;
+          _noDriverNudgeMessage = null;
+          _serverSuggestedExtra = null;
+        });
+
+        _startSearchTimer();
+        _startNearbyDriversTimer();
+        _initializeSocket();
+        _initializeMap();
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Searching with + ₹$extraAmount extra!'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+                'Rebook failed: ${RebookRideCall.message(response.jsonBody) ?? "Unknown error"}'),
+            backgroundColor: Colors.red,
+          ),
+        );
+        setState(() => _isRebooking = false);
+      }
+    } catch (e) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('An error occurred during rebooking.'),

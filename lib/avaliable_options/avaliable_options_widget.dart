@@ -44,6 +44,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   // Route Data
   double? googleDistanceKm;
   String? googleDuration;
+  double? _fareQuoteDistanceKm;
+  int? _fareQuoteDurationMin;
+  String? _fareRouteQuoteToken;
+  final Map<String, double> _serverFareQuotes = {};
 
   // Data Caching
   Future<List<dynamic>>? _vehiclesFuture;
@@ -252,6 +256,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       final String url = 'https://maps.googleapis.com/maps/api/directions/json?'
           'origin=${appState.pickupLatitude},${appState.pickupLongitude}'
           '&destination=${appState.dropLatitude},${appState.dropLongitude}'
+          '&mode=driving'
           '&key=${AppConfig.googleMapsApiKey}';
 
       final response = await http.get(Uri.parse(url));
@@ -312,19 +317,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   // 🧮 UTILITIES
   // ---------------------------------------------------------------------------
 
-  double calculateTieredFare({
-    required double distanceKm,
-    required double baseKmStart,
-    required double baseKmEnd,
-    required double baseFare,
-    required double pricePerKm,
-  }) {
-    if (distanceKm <= 0) return 0;
-    if (distanceKm <= baseKmEnd) return baseFare;
-    final extraKm = distanceKm - baseKmEnd;
-    return baseFare + (extraKm * pricePerKm);
-  }
-
   Future<List<dynamic>> _getVehicleData() async {
     try {
       final accessToken = FFAppState().accessToken;
@@ -355,12 +347,97 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       vehicles = _filterVehiclesByCategory(vehicles);
       final availableDrivers = _filterDriversByVehicleType(
           allDrivers, FFAppState().selectedRideCategory);
-
-      return _mergeDriverCountsIntoVehicles(vehicles, availableDrivers);
+      final merged = _mergeDriverCountsIntoVehicles(vehicles, availableDrivers);
+      await _loadServerFareQuotes();
+      return merged;
     } catch (e) {
       print('❌ Error fetching vehicles: $e');
     }
     return [];
+  }
+
+  Future<void> _loadServerFareQuotes() async {
+    final appState = FFAppState();
+    final pickupLat = appState.pickupLatitude;
+    final pickupLng = appState.pickupLongitude;
+    final dropLat = appState.dropLatitude;
+    final dropLng = appState.dropLongitude;
+    if (pickupLat == null ||
+        pickupLng == null ||
+        dropLat == null ||
+        dropLng == null) {
+      return;
+    }
+
+    _serverFareQuotes.clear();
+    _fareQuoteDistanceKm = null;
+    _fareQuoteDurationMin = null;
+    _fareRouteQuoteToken = null;
+    try {
+      final response = await EstimateFareCall.call(
+        pickupLat: pickupLat,
+        pickupLng: pickupLng,
+        dropLat: dropLat,
+        dropLng: dropLng,
+        token: appState.accessToken,
+      );
+      if (!response.succeeded) {
+        return;
+      }
+
+      final quotes = EstimateFareCall.quotes(response.jsonBody) ?? const [];
+      final nextQuotes = <String, double>{};
+      for (final item in quotes) {
+        if (item is! Map) continue;
+        final id = item['admin_vehicle_id']?.toString();
+        final fareValue = item['estimated_fare'];
+        final fare = fareValue is num
+            ? fareValue.toDouble()
+            : double.tryParse(fareValue?.toString() ?? '');
+        if (id != null && fare != null && fare.isFinite && fare >= 0) {
+          nextQuotes[id] = fare;
+        }
+      }
+
+      _serverFareQuotes
+        ..clear()
+        ..addAll(nextQuotes);
+      _fareRouteQuoteToken =
+          EstimateFareCall.routeQuoteToken(response.jsonBody);
+
+      // The estimate endpoint returns canonical route metrics at data-level.
+      // Prefer these over the client Directions result so the booking header,
+      // fare and persisted ride all use the same distance and duration.
+      _fareQuoteDistanceKm = _asDouble(
+        getJsonField(response.jsonBody, r'$.data.distance_km'),
+      );
+      _fareQuoteDurationMin = _asInt(
+        getJsonField(response.jsonBody, r'$.data.duration_min'),
+      );
+
+      // Keep compatibility with older TEST/LIVE backends that only included
+      // route metrics on each per-vehicle quote.
+      if ((_fareQuoteDistanceKm == null || _fareQuoteDurationMin == null) &&
+          quotes.isNotEmpty &&
+          quotes.first is Map) {
+        final route = quotes.first as Map;
+        _fareQuoteDistanceKm ??= _asDouble(route['distance_km']);
+        _fareQuoteDurationMin ??= _asInt(route['duration_min']);
+      }
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Fare quote request failed: $e');
+    }
+  }
+
+  double? _asDouble(dynamic value) {
+    if (value is num) return value.toDouble();
+    return double.tryParse(value?.toString() ?? '');
+  }
+
+  int? _asInt(dynamic value) {
+    if (value is num) return value.toInt();
+    return int.tryParse(value?.toString() ?? '');
   }
 
   List<dynamic> _filterDriversByVehicleType(
@@ -445,8 +522,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     final count = getJsonField(data, r'''$.available_drivers_count''');
     final n =
         count is int ? count : int.tryParse(count?.toString() ?? '0') ?? 0;
-    // Real count only — never invent drivers when there are none.
-    if (n <= 0) return 'No drivers nearby yet';
+    if (n <= 0) return 'No drivers nearby';
     if (n == 1) return '1 driver available';
     return '$n drivers available';
   }
@@ -591,21 +667,18 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     setState(() => isLoadingRide = true);
 
     try {
-      double distance = googleDistanceKm ??
-          calculateDistance(
-            appState.pickupLatitude!,
-            appState.pickupLongitude!,
-            appState.dropLatitude!,
-            appState.dropLongitude!,
-          );
-
-      final double rawFare = calculateTieredFare(
-        distanceKm: distance,
-        baseKmStart: appState.selectedBaseKmStart,
-        baseKmEnd: appState.selectedBaseKmEnd,
-        baseFare: appState.selectedBaseFare,
-        pricePerKm: appState.selectedPricePerKm,
-      );
+      final rawFare = _serverFareQuotes[selectedVehicleType!];
+      if (rawFare == null) {
+        await _loadServerFareQuotes();
+        if (mounted) {
+          setState(() => isLoadingRide = false);
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Could not calculate the fare. Please try again.'),
+            backgroundColor: Colors.red,
+          ));
+        }
+        return;
+      }
 
       final int finalFare =
           (rawFare - appState.discountAmount).round().clamp(0, 999999);
@@ -824,6 +897,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       paymentType: selectedPaymentMethod.toLowerCase(),
       coinsToUse: coinsToUse > 0 ? coinsToUse : null,
       autoApplyBestVoucher: appState.autoApplyBestVoucher ? true : null,
+      routeQuoteToken: _fareRouteQuoteToken,
     );
 
     if (createRideRes.succeeded) {
@@ -842,8 +916,11 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
           RideRequestScreen.routeName,
           queryParameters: {
             'rideId': rideId,
-            'totalDistanceKm': googleDistanceKm?.toString(),
-            'totalDuration': googleDuration,
+            'totalDistanceKm':
+                (_fareQuoteDistanceKm ?? googleDistanceKm)?.toString(),
+            'totalDuration': _fareQuoteDurationMin != null
+                ? '$_fareQuoteDurationMin min'
+                : googleDuration,
           },
         );
       }
@@ -877,7 +954,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     final appState = context.watch<FFAppState>();
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    double currentDistance = googleDistanceKm ?? 0.0;
+    final currentDistance = _fareQuoteDistanceKm ?? googleDistanceKm ?? 0.0;
 
     return Scaffold(
       key: scaffoldKey,
@@ -997,7 +1074,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                               const SizedBox(width: 6),
                               Flexible(
                                 child: Text(
-                                  '${_formatDistance(currentDistance)} · ${googleDuration ?? (isCalculatingRoute ? "Route…" : "—")}',
+                                  '${_formatDistance(currentDistance)} · ${_fareQuoteDurationMin != null ? "$_fareQuoteDurationMin min" : (googleDuration ?? (isCalculatingRoute ? "Route…" : "—"))}',
                                   style: GoogleFonts.inter(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w600,
@@ -1108,8 +1185,8 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                                     bottom: 130), // Padding for bottom actions
                                 itemCount: vehicles.length,
                                 itemBuilder: (context, index) {
-                                  return _buildVehicleCard(vehicles[index],
-                                      currentDistance, appState, theme);
+                                  return _buildVehicleCard(
+                                      vehicles[index], appState, theme);
                                 },
                               );
                             },
@@ -1233,8 +1310,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     );
   }
 
-  Widget _buildVehicleCard(
-      dynamic data, double distance, FFAppState appState, ThemeData theme) {
+  Widget _buildVehicleCard(dynamic data, FFAppState appState, ThemeData theme) {
     final pricing = getJsonField(data, r'''$.pricing''');
     final String vehicleId =
         getJsonField(data, r'''$.pricing.vehicle_id''')?.toString() ??
@@ -1262,17 +1338,13 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
             getJsonField(pricing, r'''$.price_per_km''').toString()) ??
         0;
 
-    final calculatedFare = calculateTieredFare(
-      distanceKm: distance,
-      baseKmStart: baseKmStart,
-      baseKmEnd: baseKmEnd,
-      baseFare: baseFare,
-      pricePerKm: pricePerKm,
-    ).round();
+    final serverFare = _serverFareQuotes[vehicleId];
+    final calculatedFare = serverFare?.round();
 
     final isSelected = selectedVehicleType == vehicleId;
-    final displayFare =
-        (calculatedFare - appState.discountAmount).clamp(0, 999999).toInt();
+    final displayFare = calculatedFare == null
+        ? null
+        : (calculatedFare - appState.discountAmount).clamp(0, 999999).toInt();
 
     // Image Handling
     String? imgUrl = getJsonField(data, r'''$.vehicle_image''')?.toString();
@@ -1490,7 +1562,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                 crossAxisAlignment: CrossAxisAlignment.end,
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Text('₹$displayFare',
+                  Text(
+                      displayFare == null
+                          ? 'Fare unavailable'
+                          : '₹$displayFare',
                       style: GoogleFonts.inter(
                           fontSize: 19,
                           fontWeight: FontWeight.w800,
@@ -1512,27 +1587,14 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   }
 
   Widget _buildBottomActions(FFAppState appState, ThemeData theme) {
-    final distance = googleDistanceKm ??
-        (appState.pickupLatitude != null && appState.dropLatitude != null
-            ? calculateDistance(
-                appState.pickupLatitude!,
-                appState.pickupLongitude!,
-                appState.dropLatitude!,
-                appState.dropLongitude!,
-              )
-            : 0.0);
-    final estimatedFare = selectedVehicleType != null
-        ? (calculateTieredFare(
-                  distanceKm: distance,
-                  baseKmStart: appState.selectedBaseKmStart,
-                  baseKmEnd: appState.selectedBaseKmEnd,
-                  baseFare: appState.selectedBaseFare,
-                  pricePerKm: appState.selectedPricePerKm,
-                ) -
-                appState.discountAmount)
-            .round()
-            .clamp(0, 999999)
-        : null;
+    final serverFare = selectedVehicleType == null
+        ? null
+        : _serverFareQuotes[selectedVehicleType!];
+    final estimatedFare = serverFare == null
+        ? null
+        : (serverFare - appState.discountAmount).round().clamp(0, 999999);
+    final canBook =
+        !isLoadingRide && selectedVehicleType != null && estimatedFare != null;
 
     const primaryOrange = Color(0xFFFF7B10);
     final maxCoinsForRide = estimatedFare != null
@@ -1735,15 +1797,14 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
             height: 54,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(16),
-              gradient: (isLoadingRide || selectedVehicleType == null)
+              gradient: !canBook
                   ? null
                   : const LinearGradient(
                       colors: [Color(0xFFFF7B10), Color(0xFFE86500)],
                     ),
-              color: (isLoadingRide || selectedVehicleType == null)
-                  ? theme.colorScheme.surfaceContainerHighest
-                  : null,
-              boxShadow: (isLoadingRide || selectedVehicleType == null)
+              color:
+                  !canBook ? theme.colorScheme.surfaceContainerHighest : null,
+              boxShadow: !canBook
                   ? null
                   : [
                       BoxShadow(
@@ -1758,7 +1819,9 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
               child: InkWell(
                 onTap: isLoadingRide || selectedVehicleType == null
                     ? null
-                    : _confirmBooking,
+                    : estimatedFare == null
+                        ? _loadServerFareQuotes
+                        : _confirmBooking,
                 borderRadius: BorderRadius.circular(16),
                 child: Center(
                   child: isLoadingRide
@@ -1771,18 +1834,17 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                           ),
                         )
                       : Text(
-                          selectedVehicleType != null && estimatedFare != null
-                              ? 'Book for ₹$amountToPay · ${_paymentDisplayLabel(selectedPaymentMethod)}'
-                              : 'Select a ride to continue',
+                          selectedVehicleType == null
+                              ? 'Select a ride to continue'
+                              : estimatedFare == null
+                                  ? 'Fare unavailable · retry'
+                                  : 'Book for ₹$amountToPay · ${_paymentDisplayLabel(selectedPaymentMethod)}',
                           textAlign: TextAlign.center,
                           style: GoogleFonts.inter(
                             fontSize: 15,
                             fontWeight: FontWeight.w800,
                             letterSpacing: -0.2,
-                            color:
-                                (isLoadingRide || selectedVehicleType == null)
-                                    ? onVar
-                                    : Colors.white,
+                            color: !canBook ? onVar : Colors.white,
                           ),
                         ),
                 ),

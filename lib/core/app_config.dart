@@ -13,6 +13,16 @@ class AppConfig {
     defaultValue: 'https://ugo-api.icacorp.org',
   );
 
+  /// Socket.IO is proxied at the API base path in TEST (for example
+  /// `/test-api/socket.io/`). Keep the host and Engine.IO path separate:
+  /// passing the API path as the Socket.IO URL makes it a namespace instead.
+  static Uri get apiUri => Uri.parse(baseApiUrl);
+  static String get socketUrl => apiUri.origin;
+  static String get socketPath {
+    final prefix = apiUri.path.replaceFirst(RegExp(r'/+$'), '');
+    return '${prefix.isEmpty ? '' : prefix}/socket.io/';
+  }
+
   /// Absolute URL for relative upload paths (`uploads/...`).
   static String resolveMediaUrl(String? path) {
     if (path == null || path.isEmpty) return '';

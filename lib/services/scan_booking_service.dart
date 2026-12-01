@@ -115,8 +115,9 @@ class ScanBookingService {
     _unsubscribe();
 
     _socket = IO.io(
-      _baseUrl,
+      AppConfig.socketUrl,
       IO.OptionBuilder()
+          .setPath(AppConfig.socketPath)
           .setTransports(['websocket'])
           .disableAutoConnect()
           .enableForceNew()
