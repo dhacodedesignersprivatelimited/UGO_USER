@@ -11,6 +11,7 @@ import '/backend/api_requests/api_calls.dart';
 import '/ride_request/ride_request_screen.dart';
 import '/flutter_flow/nav/nav.dart';
 import 'ride_chat_in_app_banner.dart';
+import 'system_notification_service.dart';
 
 /// Background message handler - MUST be top-level function.
 /// Runs when app is in background/terminated and a data message is received.
@@ -49,6 +50,13 @@ const _kCompletedTypes = {'completed', 'complete'};
 /// Backend `rideChatPush.service` sends `data.type = ride_chat`.
 bool _isRideChatData(Map<String, dynamic> data) =>
     _getEventType(data) == 'ride_chat';
+
+bool _isExpiredMessage(Map<String, dynamic> data) {
+  final rawExpiry = data['expires_at'] ?? data['expiresAt'];
+  if (rawExpiry == null) return false;
+  final expiry = DateTime.tryParse(rawExpiry.toString());
+  return expiry != null && !expiry.isAfter(DateTime.now());
+}
 
 /// Extracts ride ID from FCM data payload.
 int? _getRideId(Map<String, dynamic> data) {
@@ -150,13 +158,15 @@ void setupFirebaseMessaging(GoRouter router) {
     });
   }
 
-  // 2. Foreground messages - show in-app or rely on existing socket
+  // 2. Foreground messages: surface notifications in the system tray only.
   FirebaseMessaging.onMessage.listen((RemoteMessage message) {
     if (kDebugMode) {
       print(
           '🔔 [FCM Foreground] ${message.notification?.title ?? message.messageId}');
     }
     final raw = message.data;
+    if (_isExpiredMessage(raw)) return;
+    unawaited(SystemNotificationService.showForegroundMessage(message));
     if (raw.isEmpty) return;
     final data = Map<String, dynamic>.from(raw);
 
@@ -171,23 +181,10 @@ void setupFirebaseMessaging(GoRouter router) {
     }
 
     final rideId = _getRideId(data);
-    final eventType = _getEventType(data);
-
     if (rideId != null) {
       // Update booking state so Home knows we have an active ride
       FFAppState().currentRideId = rideId;
       FFAppState().bookingInProgress = true;
-
-      final currentLocation = router.getCurrentLocation();
-      final alreadyOnRide = currentLocation.contains('autoBook') ||
-          currentLocation.contains('auto-book') ||
-          currentLocation.contains('rideRequest') ||
-          currentLocation.contains('ride-request');
-      final alreadyOnComplete = currentLocation.contains('ridecomplete');
-
-      if (!alreadyOnRide && !alreadyOnComplete) {
-        _handleRideNotification(router, rideId, eventType);
-      }
     }
   });
 
@@ -197,6 +194,7 @@ void setupFirebaseMessaging(GoRouter router) {
       print('🔔 [FCM OpenedApp] ${message.data}');
     }
     final raw = message.data;
+    if (_isExpiredMessage(raw)) return;
     if (raw.isEmpty) return;
     final data = Map<String, dynamic>.from(raw);
 
@@ -227,6 +225,7 @@ void setupFirebaseMessaging(GoRouter router) {
       print('🔔 [FCM Initial] ${message.data}');
     }
     final raw = message.data;
+    if (_isExpiredMessage(raw)) return;
     if (raw.isEmpty) return;
     final data = Map<String, dynamic>.from(raw);
 

@@ -58,6 +58,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   BitmapDescriptor? _bikeIcon;
   BitmapDescriptor? _autoIcon;
   BitmapDescriptor? _carIcon;
+  final Map<int, BitmapDescriptor> _vehicleMarkerIcons = {};
 
   // Razorpay & Wallet
   late Razorpay _razorpay;
@@ -158,7 +159,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   }
 
   Future<void> _loadVehicleIconsIfNeeded() async {
-    if (_bikeIcon != null) return;
+    if (_bikeIcon != null && _vehicleMarkerIcons.isNotEmpty) return;
     try {
       final config = ImageConfiguration(size: Size(48, 48));
       final results = await Future.wait([
@@ -170,6 +171,23 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
         _bikeIcon = results[0];
         _autoIcon = results[1];
         _carIcon = results[2];
+      }
+      final typesResponse = await GetVehicleTypesCall.call();
+      final types = GetVehicleTypesCall.vehicles(typesResponse.jsonBody) ?? [];
+      for (final item in types) {
+        if (item is! Map) continue;
+        final idValue = item['id'];
+        final id = idValue is int ? idValue : int.tryParse('$idValue');
+        final markerPath = item['driver_marker_icon']?.toString();
+        if (id == null || markerPath == null || markerPath.trim().isEmpty) continue;
+        try {
+          final response = await http.get(Uri.parse(AppConfig.resolveMediaUrl(markerPath)));
+          if (response.statusCode == 200 && response.bodyBytes.isNotEmpty && mounted) {
+            _vehicleMarkerIcons[id] = BitmapDescriptor.bytes(response.bodyBytes, imagePixelRatio: 2);
+          }
+        } catch (_) {
+          // Keep the bundled vehicle icon when a custom marker is unavailable.
+        }
       }
     } catch (e) {
       print('❌ Error loading vehicle icons: $e');
@@ -219,7 +237,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                 : vt == 3
                     ? 'car'
                     : 'ride';
-        final driverIcon = (vt == 1
+        final driverIcon = _vehicleMarkerIcons[vt] ?? (vt == 1
                 ? _autoIcon
                 : vt == 2
                     ? _bikeIcon

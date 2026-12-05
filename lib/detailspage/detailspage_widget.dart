@@ -4,6 +4,7 @@ import '../login/login_widget.dart';
 import '/backend/api_requests/api_calls.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/notifications/fcm_service.dart';
+import '/services/install_referrer_service.dart';
 import '/flutter_flow/flutter_flow_widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -49,6 +50,17 @@ class _DetailspageWidgetState extends State<DetailspageWidget> {
     _model.textFieldFocusNode4 ??= FocusNode();
 
     _initFCMToken();
+    unawaited(_prefillReferralCode());
+  }
+
+  Future<void> _prefillReferralCode() async {
+    final code = await InstallReferrerService.getReferralCode();
+    if (!mounted || code == null || code.isEmpty) return;
+    final controller = _model.textController4;
+    if (controller != null && controller.text.trim().isEmpty) {
+      controller.text = code;
+      setState(() {});
+    }
   }
 
   @override
@@ -194,6 +206,7 @@ class _DetailspageWidgetState extends State<DetailspageWidget> {
             print('⚠️ Failed to apply referral code: $e');
           }
         }
+        await InstallReferrerService.clearPendingReferralCode();
         // ----------------------------------------
 
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(

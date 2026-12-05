@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '/backend/api_requests/api_calls.dart';
 import '/flutter_flow/flutter_flow_icon_button.dart';
 import '/flutter_flow/flutter_flow_util.dart';
@@ -23,6 +25,7 @@ class _PushnotificationsWidgetState extends State<PushnotificationsWidget>
     with TickerProviderStateMixin {
   late PushnotificationsModel _model;
   final scaffoldKey = GlobalKey<ScaffoldState>();
+  Timer? _expiryTimer;
 
   @override
   void initState() {
@@ -42,12 +45,48 @@ class _PushnotificationsWidgetState extends State<PushnotificationsWidget>
     debugPrint('🔄 Fetching all notifications...');
     await _model.fetchNotifications();
     if (mounted) {
+      _scheduleExpiryRefresh();
       setState(() {});
     }
   }
 
+  List<dynamic> _visibleNotifications() {
+    final notifications = GetAllNotificationsCall.notifications(
+        _model.notificationsResponse?.jsonBody);
+    final now = DateTime.now();
+    return (notifications ?? []).where((item) {
+      final rawExpiry = getJsonField(item, r'''$.expires_at''') ??
+          getJsonField(item, r'''$.expiresAt''');
+      final expiry = DateTime.tryParse(rawExpiry?.toString() ?? '');
+      return expiry == null || expiry.isAfter(now);
+    }).toList();
+  }
+
+  void _scheduleExpiryRefresh() {
+    _expiryTimer?.cancel();
+    final now = DateTime.now();
+    final expiries = _visibleNotifications()
+        .map((item) => DateTime.tryParse(
+            (getJsonField(item, r'''$.expires_at''') ??
+                        getJsonField(item, r'''$.expiresAt'''))
+                    ?.toString() ??
+                ''))
+        .whereType<DateTime>()
+        .where((expiry) => expiry.isAfter(now))
+        .toList();
+    if (expiries.isEmpty) return;
+    expiries.sort();
+    final delay =
+        expiries.first.difference(now) + const Duration(milliseconds: 20);
+    _expiryTimer = Timer(delay, () {
+      if (!mounted) return;
+      setState(_scheduleExpiryRefresh);
+    });
+  }
+
   @override
   void dispose() {
+    _expiryTimer?.cancel();
     _model.dispose();
     super.dispose();
   }
@@ -83,11 +122,9 @@ class _PushnotificationsWidgetState extends State<PushnotificationsWidget>
           actions: [
             Builder(
               builder: (context) {
-                final raw = GetAllNotificationsCall.notifications(
-                    _model.notificationsResponse?.jsonBody);
-                final hasUnread = raw?.any(
-                        (n) => getJsonField(n, r'''$.is_read''') != true) ??
-                    false;
+                final visible = _visibleNotifications();
+                final hasUnread = visible
+                    .any((n) => getJsonField(n, r'''$.is_read''') != true);
                 if (!hasUnread) return const SizedBox.shrink();
                 return TextButton(
                   onPressed: () async {
@@ -126,8 +163,7 @@ class _PushnotificationsWidgetState extends State<PushnotificationsWidget>
       );
     }
 
-    final userNotifications = GetAllNotificationsCall.notifications(
-        _model.notificationsResponse?.jsonBody);
+    final userNotifications = _visibleNotifications();
 
     debugPrint('📊 Inbox notifications: ${userNotifications?.length ?? 0}');
 

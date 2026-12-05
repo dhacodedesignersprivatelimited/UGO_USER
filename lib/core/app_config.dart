@@ -6,12 +6,16 @@ class AppConfig {
   static final AppConfig _instance = AppConfig._();
   static AppConfig get instance => _instance;
 
-  /// Production default; override when pointing at another environment:
-  /// `flutter run --dart-define=BASE_API_URL=https://your-host.example`
-  static const String baseApiUrl = String.fromEnvironment(
-    'BASE_API_URL',
-    defaultValue: 'https://ugo-api.icacorp.org',
-  );
+  /// Both rider and driver apps use APP_ENV to select the same backend process.
+  /// BASE_API_URL remains available for local or temporary endpoint overrides.
+  static String get baseApiUrl {
+    const explicitUrl = String.fromEnvironment('BASE_API_URL');
+    if (explicitUrl.isNotEmpty) return explicitUrl;
+    const environment = String.fromEnvironment('APP_ENV', defaultValue: 'live');
+    return environment.toLowerCase() == 'test'
+        ? 'https://ugo-api.icacorp.org/test-api'
+        : 'https://ugo-api.icacorp.org';
+  }
 
   /// Socket.IO is proxied at the API base path in TEST (for example
   /// `/test-api/socket.io/`). Keep the host and Engine.IO path separate:

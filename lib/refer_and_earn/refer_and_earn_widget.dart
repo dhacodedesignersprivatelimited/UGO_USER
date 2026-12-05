@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
+import 'package:barcode_widget/barcode_widget.dart';
 import '/backend/api_requests/api_calls.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/utils/coin_wallet_inr.dart';
@@ -207,7 +208,7 @@ class _ReferAndEarnWidgetState extends State<ReferAndEarnWidget>
   String get _referralSharePlain => '🚖 *Join UGO Taxi!* 🚖\n\n'
       'Get premium rides at great prices. Use my Referral Code: *$_referralCode* 🎁\n\n'
       'Download now:\n'
-      'https://play.google.com/store/apps/details?id=com.ugotaxi_rajkumar.user';
+      '$_referralInstallUrl';
 
   Future<XFile> _getLogoXFile() async {
     final byteData =
@@ -278,6 +279,15 @@ class _ReferAndEarnWidgetState extends State<ReferAndEarnWidget>
   }
 
   double get _coinsInRupees => CoinWalletInr.toInr(_coinsBalance);
+
+  String get _referralInstallUrl => Uri.https(
+        'play.google.com',
+        '/store/apps/details',
+        {
+          'id': 'com.ugotaxi_rajkumar.user',
+          'referrer': 'referral_code=$_referralCode',
+        },
+      ).toString();
 
   String _statusLabel(Map<dynamic, dynamic> row) {
     final rowSt = row['referral_row_status']?.toString().toLowerCase() ?? '';
@@ -891,6 +901,32 @@ class _ReferAndEarnWidgetState extends State<ReferAndEarnWidget>
                   letterSpacing: 4,
                 ),
               ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Scan to install UGO and apply your code',
+            textAlign: TextAlign.center,
+            style: GoogleFonts.inter(
+              color: _ReferPalette.ink,
+              fontWeight: FontWeight.w600,
+              fontSize: 13,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: _ReferPalette.primaryLight),
+            ),
+            child: BarcodeWidget(
+              barcode: Barcode.qrCode(),
+              data: _referralInstallUrl,
+              width: 180,
+              height: 180,
+              drawText: false,
             ),
           ),
           const SizedBox(height: 20),
