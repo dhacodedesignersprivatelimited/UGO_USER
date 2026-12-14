@@ -76,6 +76,29 @@ android {
         multiDexEnabled true
     }
 
+    // Produce architecture-specific APKs for direct distribution/testing.
+    // Keep both ARM architectures used by phones and x86_64 for emulators.
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'armeabi-v7a', 'arm64-v8a', 'x86_64'
+            universalApk false
+        }
+    }
+
+    flavorDimensions "environment"
+    productFlavors {
+        live {
+            dimension "environment"
+            applicationId "com.ugotaxi_rajkumar.user"
+        }
+        staging {
+            dimension "environment"
+            applicationId "com.ugotaxi_rajkumar.user.test"
+        }
+    }
+
 
     signingConfigs {
         release {
