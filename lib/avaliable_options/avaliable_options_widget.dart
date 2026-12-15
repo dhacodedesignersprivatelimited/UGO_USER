@@ -12,6 +12,7 @@ import 'package:http/http.dart' as http;
 import 'dart:math' show cos, sqrt, asin, sin, min;
 import 'dart:async';
 import 'package:razorpay_flutter/razorpay_flutter.dart';
+import 'package:ugouser/config/payment_config.dart';
 export 'avaliable_options_model.dart';
 
 class AvaliableOptionsWidget extends StatefulWidget {
@@ -782,13 +783,15 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
         ));
       }
 
-      _pendingWalletShortfall = shortfall;
+      // Razorpay top-up order uses whole rupees here, so record the exact
+      // amount charged (not the fractional shortfall) for server verification.
+      _pendingWalletShortfall = differenceAmount.toDouble();
       _pendingFinalFare = rideAmount;
       _pendingCoinsToUse = coinsToUse;
       _pendingVehicleType = selectedVehicleType;
 
       // 4️⃣ OPEN RAZORPAY FOR DIFFERENCE
-      _openRazorpayForWallet(differenceAmount, appState);
+      await _openRazorpayForWallet(differenceAmount, appState);
 
       // Return false to wait for Razorpay success callback
       return false;
@@ -802,26 +805,39 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     }
   }
 
-  void _openRazorpayForWallet(int amountInRupees, FFAppState appState) {
-    var options = {
-      'key': 'rzp_test_SAvHgTPEoPnNo7',
-      'amount': (amountInRupees * 100), // Convert to paise
-      'name': 'Ugo App',
-      'description': 'Wallet Top-up for Ride',
-      'prefill': {
-        'contact': '9885881832',
-        'email': 'test@email.com',
-      },
-    };
-
+  Future<void> _openRazorpayForWallet(
+      int amountInRupees, FFAppState appState) async {
     try {
-      _razorpay.open(options);
+      final orderRes = await CreateRazorpayOrderCall.call(
+        amount: amountInRupees,
+        token: appState.accessToken,
+      );
+      final orderId = CreateRazorpayOrderCall.orderId(orderRes.jsonBody);
+      if (!orderRes.succeeded || orderId == null || orderId.isEmpty) {
+        throw Exception(
+          getJsonField(orderRes.jsonBody, r'$.message')?.toString() ??
+              'Could not create a secure wallet top-up order.',
+        );
+      }
+      _razorpay.open({
+        'key': PaymentConfig().getRazorpayKey(),
+        'order_id': orderId,
+        'name': 'Ugo App',
+        'description': 'Wallet top-up for ride',
+        'prefill': {'contact': '', 'email': ''},
+      });
     } catch (e) {
       print('❌ Razorpay Error: $e');
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Payment Error: ${e.toString()}'),
-        backgroundColor: Colors.red,
-      ));
+      _pendingWalletShortfall = null;
+      _pendingFinalFare = null;
+      _pendingCoinsToUse = null;
+      _pendingVehicleType = null;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Payment Error: ${e.toString()}'),
+          backgroundColor: Colors.red,
+        ));
+      }
     }
   }
 
@@ -845,6 +861,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
         token: appState.accessToken,
         razorpayPaymentId: response.paymentId,
         razorpayOrderId: response.orderId,
+        razorpaySignature: response.signature,
       );
 
       if (addMoneyRes.succeeded) {
@@ -858,8 +875,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
 
         if (walletRes.succeeded) {
           final newBalance = GetwalletCall.walletBalance(walletRes.jsonBody);
+          appState.walletBalance =
+              double.tryParse(newBalance ?? '') ?? appState.walletBalance;
           print('✅ Updated Wallet Balance: ₹$newBalance');
-          setState(() {});
+          if (mounted) setState(() {});
 
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content: Text('✅ Payment successful! Wallet updated.'),
@@ -881,6 +900,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
         }
       } else {
         print('❌ Failed to add money to wallet');
+        _pendingFinalFare = null;
+        _pendingCoinsToUse = null;
+        _pendingWalletShortfall = null;
+        _pendingVehicleType = null;
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('❌ Failed to update wallet'),
           backgroundColor: Colors.red,
@@ -889,6 +912,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       }
     } catch (e) {
       print('❌ Error: $e');
+      _pendingFinalFare = null;
+      _pendingCoinsToUse = null;
+      _pendingWalletShortfall = null;
+      _pendingVehicleType = null;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text('Error: ${e.toString()}'),
         backgroundColor: Colors.red,
@@ -957,6 +984,11 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
 
   void _handlePaymentError(PaymentFailureResponse response) {
     print('❌ Payment Error: ${response.message}');
+    _pendingWalletShortfall = null;
+    _pendingFinalFare = null;
+    _pendingCoinsToUse = null;
+    _pendingVehicleType = null;
+    if (mounted) setState(() => isLoadingRide = false);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text('❌ Payment Failed: ${response.message}'),
       backgroundColor: Colors.red,

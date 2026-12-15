@@ -1059,6 +1059,7 @@ class AddMoneyToWalletCall {
     String? currency = "INR",
     String? razorpayPaymentId,
     String? razorpayOrderId,
+    String? razorpaySignature,
     String? token,
   }) async {
     final body = <String, dynamic>{
@@ -1071,6 +1072,9 @@ class AddMoneyToWalletCall {
     }
     if (razorpayOrderId != null && razorpayOrderId.isNotEmpty) {
       body['razorpay_order_id'] = razorpayOrderId;
+    }
+    if (razorpaySignature != null && razorpaySignature.isNotEmpty) {
+      body['razorpay_signature'] = razorpaySignature;
     }
     final ffApiRequestBody = jsonEncode(body);
 

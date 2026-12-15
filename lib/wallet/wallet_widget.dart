@@ -34,6 +34,7 @@ class _WalletWidgetState extends State<WalletWidget> {
   double? _coinsValueInrFromApi;
   List<Map<String, dynamic>> _recentWalletTx = [];
   final ScrollController _scrollController = ScrollController();
+  double? _pendingTopupAmount;
 
   final scaffoldKey = GlobalKey<ScaffoldState>();
   late Razorpay _razorpay;
@@ -485,34 +486,30 @@ class _WalletWidgetState extends State<WalletWidget> {
 
   Future<void> _openRazorpay(double amount) async {
     try {
-      String? orderId;
-      try {
-        // Create order on backend for payment verification (if supported)
-        final orderRes = await CreateRazorpayOrderCall.call(
-          amount: amount,
-          token: FFAppState().accessToken,
+      final orderRes = await CreateRazorpayOrderCall.call(
+        amount: amount,
+        token: FFAppState().accessToken,
+      );
+      final orderId = CreateRazorpayOrderCall.orderId(orderRes.jsonBody);
+      if (!orderRes.succeeded || orderId == null || orderId.isEmpty) {
+        throw Exception(
+          AddMoneyToWalletCall.message(orderRes.jsonBody) ??
+              'Could not create a secure wallet top-up order.',
         );
-        orderId = CreateRazorpayOrderCall.orderId(orderRes.jsonBody);
-      } catch (_) {
-        // Backend may not support wallet orders; continue with amount only
       }
 
+      _pendingTopupAmount = amount;
       final options = <String, dynamic>{
         'key': PaymentConfig().getRazorpayKey(),
-        'amount': (amount * 100).toInt(), // paise
+        'order_id': orderId,
         'name': 'Ugo App',
         'description': 'Wallet Recharge',
-        'prefill': {
-          'contact': '9885881832',
-          'email': 'test@email.com',
-        },
+        'prefill': {'contact': '', 'email': ''},
       };
-      if (orderId != null && orderId.isNotEmpty) {
-        options['order_id'] = orderId;
-      }
 
       _razorpay.open(options);
     } catch (e) {
+      _pendingTopupAmount = null;
       debugPrint("Razorpay Error: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -525,7 +522,7 @@ class _WalletWidgetState extends State<WalletWidget> {
   }
 
   void _handlePaymentSuccess(PaymentSuccessResponse response) async {
-    final amount = double.tryParse(_amountController.text.trim());
+    final amount = _pendingTopupAmount;
     if (amount == null || amount <= 0) return;
 
     try {
@@ -535,6 +532,7 @@ class _WalletWidgetState extends State<WalletWidget> {
         token: FFAppState().accessToken,
         razorpayPaymentId: response.paymentId,
         razorpayOrderId: response.orderId,
+        razorpaySignature: response.signature,
       );
 
       if (AddMoneyToWalletCall.success(apiResponse.jsonBody) == true) {
@@ -552,7 +550,9 @@ class _WalletWidgetState extends State<WalletWidget> {
             ),
           );
         }
+        _pendingTopupAmount = null;
       } else {
+        _pendingTopupAmount = null;
         final msg = AddMoneyToWalletCall.message(apiResponse.jsonBody);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -565,6 +565,7 @@ class _WalletWidgetState extends State<WalletWidget> {
         }
       }
     } catch (e) {
+      _pendingTopupAmount = null;
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -577,6 +578,7 @@ class _WalletWidgetState extends State<WalletWidget> {
   }
 
   void _handlePaymentError(PaymentFailureResponse response) {
+    _pendingTopupAmount = null;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
           content: Text(FFLocalizations.of(context).getText('payment_failed'))),
