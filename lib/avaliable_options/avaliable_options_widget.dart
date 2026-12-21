@@ -1144,13 +1144,13 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
             ),
           ),
 
-          // 3. Draggable Bottom Sheet (Vehicle List)
-          DraggableScrollableSheet(
-            initialChildSize: 0.58,
-            minChildSize: 0.45,
-            maxChildSize: 0.9,
-            builder: (context, scrollController) {
-              return Container(
+          // Keep the vehicle list independently scrollable above the actions.
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: MediaQuery.sizeOf(context).height * 0.62,
+            child: Container(
                 decoration: BoxDecoration(
                   color: theme.colorScheme.surface,
                   borderRadius:
@@ -1163,10 +1163,8 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                     ),
                   ],
                 ),
-                child: Stack(
+                child: Column(
                   children: [
-                    Column(
-                      children: [
                         // Drag Handle
                         Container(
                           margin: const EdgeInsets.only(top: 12, bottom: 8),
@@ -1226,13 +1224,13 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                               }
 
                               return ListView.builder(
-                                controller:
-                                    scrollController, // Key for dragging
+                                primary: false,
+                                physics: const AlwaysScrollableScrollPhysics(),
                                 padding: const EdgeInsets.only(
                                     left: 20,
                                     right: 20,
                                     top: 8,
-                                    bottom: 130), // Padding for bottom actions
+                                    bottom: 12),
                                 itemCount: vehicles.length,
                                 itemBuilder: (context, index) {
                                   return _buildVehicleCard(
@@ -1242,13 +1240,8 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                             },
                           ),
                         ),
-                      ],
-                    ),
-
                     // Fixed Bottom Section (Payment & Confirm)
-                    Align(
-                      alignment: Alignment.bottomCenter,
-                      child: DecoratedBox(
+                    DecoratedBox(
                         decoration: BoxDecoration(
                           color: theme.colorScheme.surface,
                           boxShadow: [
@@ -1260,12 +1253,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                           ],
                         ),
                         child: _buildBottomActions(appState, theme),
-                      ),
                     ),
                   ],
                 ),
-              );
-            },
+            ),
           ),
         ],
       ),
