@@ -242,13 +242,10 @@ class _ServiceoptionsWidgetState extends State<ServiceoptionsWidget> {
                 )),
       );
     }
-    final vehicles = _vehicleTypes.isEmpty
-        ? [
-            {'id': 2, 'name': 'bike', 'image': null},
-            {'id': 1, 'name': 'auto', 'image': null},
-            {'id': 3, 'name': 'car', 'image': null},
-          ]
-        : _vehicleTypes;
+    final vehicles = _vehicleTypes;
+    if (vehicles.isEmpty) {
+      return const Text('No ride categories are currently available.');
+    }
 
     List<Widget> displayItems = [];
     for (final v in vehicles) {

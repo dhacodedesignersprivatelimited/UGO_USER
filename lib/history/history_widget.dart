@@ -11,6 +11,18 @@ import 'package:google_fonts/google_fonts.dart';
 import 'history_model.dart';
 export 'history_model.dart';
 
+// Ride history is displayed in the service area's time zone (IST).
+String _rideHistoryDateTime(dynamic ride) {
+  final timestamp = getJsonField(ride, r'''$.ride_timestamp''')?.toString();
+  final date = getJsonField(ride, r'''$.date''')?.toString() ?? '';
+  final time = getJsonField(ride, r'''$.time''')?.toString() ?? '';
+  final instant = DateTime.tryParse(timestamp ?? '') ??
+      DateTime.tryParse('${date}T${time}Z');
+  if (instant == null) return [date, time].where((s) => s.isNotEmpty).join(' · ');
+  final ist = instant.toUtc().add(const Duration(hours: 5, minutes: 30));
+  return DateFormat('d MMM yyyy · h:mm a').format(ist);
+}
+
 class HistoryWidget extends StatefulWidget {
   const HistoryWidget({super.key});
 
@@ -526,8 +538,7 @@ class _HistoryWidgetState extends State<HistoryWidget> {
         getJsonField(rideItem, r'''$.from_location''')?.toString() ?? 'Pickup';
     final drop =
         getJsonField(rideItem, r'''$.to_location''')?.toString() ?? 'Drop-off';
-    final dateStr = getJsonField(rideItem, r'''$.date''')?.toString() ?? '';
-    final timeStr = getJsonField(rideItem, r'''$.time''')?.toString() ?? '';
+    final dateTime = _rideHistoryDateTime(rideItem);
     final amount = getJsonField(rideItem, r'''$.amount''')?.toString() ?? '0';
     final rawStatus =
         getJsonField(rideItem, r'''$.ride_status''')?.toString() ?? '';
@@ -670,7 +681,7 @@ class _HistoryWidgetState extends State<HistoryWidget> {
                                   size: 16, color: Colors.grey[500]),
                               const SizedBox(width: 6),
                               Text(
-                                '$dateStr · $timeStr',
+                                dateTime,
                                 style: GoogleFonts.inter(
                                   fontSize: 13,
                                   color: const Color(0xFF64748B),
@@ -781,8 +792,7 @@ class _HistoryWidgetState extends State<HistoryWidget> {
     final fare = getJsonField(rideItem, r'''$.amount''')?.toString() ?? '0';
     final driverName =
         getJsonField(rideItem, r'''$.driver_name''')?.toString() ?? '—';
-    final date = getJsonField(rideItem, r'''$.date''')?.toString() ?? '';
-    final time = getJsonField(rideItem, r'''$.time''')?.toString() ?? '';
+    final dateTime = _rideHistoryDateTime(rideItem);
     final rawStatus =
         getJsonField(rideItem, r'''$.ride_status''')?.toString() ?? '';
     final badge = displayBookingStatus(rawStatus);
@@ -872,7 +882,7 @@ class _HistoryWidgetState extends State<HistoryWidget> {
             ),
             const SizedBox(height: 20),
             _detailRow(
-                Icons.calendar_today_rounded, 'Date & time', '$date $time'),
+                Icons.calendar_today_rounded, 'Date & time', dateTime),
             const SizedBox(height: 14),
             _detailRow(
               Icons.local_taxi_rounded,

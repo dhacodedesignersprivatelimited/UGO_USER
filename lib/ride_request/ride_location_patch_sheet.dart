@@ -7,6 +7,8 @@ import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/flutter_flow/flutter_flow_widgets.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show Factory;
+import 'package:flutter/gestures.dart' show EagerGestureRecognizer, OneSequenceGestureRecognizer;
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -47,6 +49,10 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
   gm.GoogleMapController? _mapController;
   gm.LatLng? _lastCameraTarget;
   Timer? _reverseGeoDebounce;
+  Timer? _routeDebounce;
+  int _selectionRevision = 0;
+  bool _routePreviewFailed = false;
+  Set<gm.Polyline> _routeLines = {};
   bool _skipFirstMapIdle = true;
   bool _suppressIdleGeocode = false;
 
@@ -57,12 +63,81 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
     _lng = widget.initialLng;
     _address = widget.initialAddress;
     _lastCameraTarget = gm.LatLng(widget.initialLat, widget.initialLng);
+    _scheduleRoutePreview(widget.initialLat, widget.initialLng);
   }
 
   @override
   void dispose() {
     _reverseGeoDebounce?.cancel();
+    _routeDebounce?.cancel();
     super.dispose();
+  }
+
+  void _scheduleRoutePreview(double lat, double lng) {
+    final revision = ++_selectionRevision;
+    _routeDebounce?.cancel();
+    _routeDebounce = Timer(const Duration(milliseconds: 650), () async {
+      try {
+        final result = await PreviewRideLocationRouteCall.call(
+          rideId: widget.rideId,
+          token: FFAppState().accessToken,
+          latitude: lat,
+          longitude: lng,
+          editPickup: widget.editPickup,
+        );
+        if (!mounted || revision != _selectionRevision) return;
+        if (!result.succeeded) {
+          setState(() => _routePreviewFailed = true);
+          return;
+        }
+        final encoded =
+            getJsonField(result.jsonBody, r'$.data.route_polyline')?.toString();
+        final points = _decodeRoute(encoded ?? '');
+        if (points.length < 2) return;
+        setState(() {
+          _routePreviewFailed = false;
+          _routeLines = {
+              gm.Polyline(
+                polylineId: const gm.PolylineId('preview'),
+                points: points,
+                color: const Color(0xfff57c00),
+                width: 5,
+              ),
+            };
+        });
+      } catch (_) {
+        if (mounted && revision == _selectionRevision) {
+          setState(() => _routePreviewFailed = true);
+        }
+      }
+    });
+  }
+
+  List<gm.LatLng> _decodeRoute(String encoded) {
+    final points = <gm.LatLng>[];
+    int index = 0, lat = 0, lng = 0;
+    int readDelta() {
+      int result = 0, shift = 0, b;
+      do {
+        if (index >= encoded.length || shift > 30)
+          throw const FormatException();
+        b = encoded.codeUnitAt(index++) - 63;
+        result |= (b & 31) << shift;
+        shift += 5;
+      } while (b >= 32);
+      return (result & 1) != 0 ? ~(result >> 1) : result >> 1;
+    }
+
+    try {
+      while (index < encoded.length) {
+        lat += readDelta();
+        lng += readDelta();
+        points.add(gm.LatLng(lat / 1e5, lng / 1e5));
+      }
+    } on FormatException {
+      return [];
+    }
+    return points;
   }
 
   void _scheduleReverseGeocode() {
@@ -76,13 +151,18 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
   }
 
   Future<void> _reverseGeocodePinned(gm.LatLng target) async {
+    final revision = _selectionRevision;
+    bool isCurrent() =>
+        mounted &&
+        revision == _selectionRevision &&
+        _lastCameraTarget == target;
     setState(() => _reverseGeoBusy = true);
     try {
       final list = await placemarkFromCoordinates(
         target.latitude,
         target.longitude,
       );
-      if (!mounted) return;
+      if (!isCurrent()) return;
       if (list.isEmpty) {
         setState(() {
           _lat = target.latitude;
@@ -104,7 +184,7 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
         _reverseGeoBusy = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!isCurrent()) return;
       setState(() {
         _lat = target.latitude;
         _lng = target.longitude;
@@ -140,6 +220,31 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
     return parts.join(', ');
   }
 
+  Future<void> _selectMapPoint(gm.LatLng point) async {
+    _reverseGeoDebounce?.cancel();
+    _scheduleRoutePreview(point.latitude, point.longitude);
+    final revision = _selectionRevision;
+    _lastCameraTarget = point;
+    setState(() {
+      _lat = point.latitude;
+      _lng = point.longitude;
+      _address = '${point.latitude.toStringAsFixed(5)}, ${point.longitude.toStringAsFixed(5)}';
+      _reverseGeoBusy = false;
+      _routeLines = {};
+    });
+    _suppressIdleGeocode = true;
+    try {
+      await _mapController?.animateCamera(gm.CameraUpdate.newLatLng(point));
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+    } finally {
+      if (mounted && revision == _selectionRevision) {
+        _lastCameraTarget = point;
+        _suppressIdleGeocode = false;
+        await _reverseGeocodePinned(point);
+      }
+    }
+  }
+
   Future<void> _goToMyLocation() async {
     try {
       var perm = await Geolocator.checkPermission();
@@ -164,6 +269,7 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
       final pos = await Geolocator.getCurrentPosition();
       final t = gm.LatLng(pos.latitude, pos.longitude);
       _lastCameraTarget = t;
+      _scheduleRoutePreview(t.latitude, t.longitude);
       await _mapController?.animateCamera(
         gm.CameraUpdate.newLatLngZoom(t, 16),
       );
@@ -395,6 +501,12 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
                           onSelect: (place) async {
                             final lat = place.latLng.latitude;
                             final lng = place.latLng.longitude;
+                            if (!lat.isFinite ||
+                                !lng.isFinite ||
+                                (lat == 0 && lng == 0)) return;
+                            _reverseGeoDebounce?.cancel();
+                            _reverseGeoBusy = false;
+                            _scheduleRoutePreview(lat, lng);
                             setState(() {
                               _lat = lat;
                               _lng = lng;
@@ -619,13 +731,40 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
                   zoom: 15,
                 ),
                 onMapCreated: (c) => _mapController = c,
-                onCameraMove: (pos) => _lastCameraTarget = pos.target,
+                polylines: _routeLines,
+                onTap: _selectMapPoint,
+                // Let the map receive pan gestures inside the scrollable sheet.
+                gestureRecognizers: {
+                  Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new),
+                },
+                onCameraMove: (pos) {
+                  if (_lastCameraTarget != pos.target) {
+                    _lastCameraTarget = pos.target;
+                    if (!_suppressIdleGeocode) {
+                      _selectionRevision++;
+                      _routeDebounce?.cancel();
+                      _reverseGeoDebounce?.cancel();
+                    }
+                  }
+                },
                 onCameraIdle: () {
                   if (_skipFirstMapIdle) {
                     _skipFirstMapIdle = false;
                     return;
                   }
                   if (_suppressIdleGeocode) return;
+                  final target = _lastCameraTarget;
+                  if (target != null) {
+                    setState(() {
+                      _lat = target.latitude;
+                      _lng = target.longitude;
+                      _reverseGeoBusy = false;
+                      _routeLines = {};
+                      _address =
+                          '${target.latitude.toStringAsFixed(5)}, ${target.longitude.toStringAsFixed(5)}';
+                    });
+                    _scheduleRoutePreview(target.latitude, target.longitude);
+                  }
                   _scheduleReverseGeocode();
                 },
                 myLocationButtonEnabled: false,
@@ -673,6 +812,27 @@ class _RideLocationPatchSheetState extends State<RideLocationPatchSheet> {
                 ),
               ),
             ),
+            if (_routePreviewFailed)
+              Positioned(
+                left: 8,
+                bottom: 8,
+                child: Material(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(8),
+                  child: InkWell(
+                    onTap: () {
+                      if (_lat != null && _lng != null) {
+                        setState(() => _routePreviewFailed = false);
+                        _scheduleRoutePreview(_lat!, _lng!);
+                      }
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.all(8),
+                      child: Text('Route unavailable · Retry', style: TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                ),
+              ),
             if (_reverseGeoBusy)
               Positioned(
                 top: 8,

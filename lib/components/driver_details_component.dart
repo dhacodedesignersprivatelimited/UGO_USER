@@ -387,6 +387,7 @@ class _DriverDetailsComponentState extends State<DriverDetailsComponent>
                     pickup,
                     dropoff,
                     amount,
+                    isStarted: isStarted,
                     showPickupEdit: widget.canEditPickupLocation &&
                         widget.onEditPickup != null,
                     showDropEdit:
@@ -941,6 +942,7 @@ class _DriverDetailsComponentState extends State<DriverDetailsComponent>
     String pickup,
     String dropoff,
     String amount, {
+    bool isStarted = false,
     bool showPickupEdit = false,
     bool showDropEdit = false,
     VoidCallback? onEditPickup,
@@ -993,11 +995,20 @@ class _DriverDetailsComponentState extends State<DriverDetailsComponent>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Distance',
+                    if (isStarted && widget.totalRoadDistanceKm != null) ...[
+                      Text('Booked trip',
+                          style: _font(size: 11, color: const Color(0xFF9CA3AF))),
+                      Text(_formatDistance(widget.totalRoadDistanceKm),
+                          style: _font(size: 15, weight: FontWeight.w600)),
+                      const SizedBox(height: 6),
+                    ],
+                    Text(isStarted ? 'Remaining to drop' : 'Distance',
                         style: _font(size: 11, color: const Color(0xFF9CA3AF))),
                     const SizedBox(height: 2),
                     Text(
-                      _formatDistance(widget.totalRoadDistanceKm),
+                      _formatDistance(isStarted
+                          ? widget.currentRemainingDistance
+                          : widget.totalRoadDistanceKm),
                       style: _font(size: 15, weight: FontWeight.w600),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,

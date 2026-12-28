@@ -25,8 +25,8 @@ import 'package:socket_io_client/socket_io_client.dart' as IO;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:geolocator/geolocator.dart';
 import '/ride_session.dart';
-import '/services/route_distance_service.dart';
 import '/core/app_config.dart';
+import '/services/admin_driver_markers.dart';
 import 'package:go_router/go_router.dart';
 
 /// In-app ride request / trip UI. Prefer navigating via [RideRequestScreen.routeName];
@@ -115,6 +115,10 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
 
   // Distance tracking
   double? _currentRemainingDistance;
+  bool _liveRouteInFlight = false;
+  DateTime? _lastLiveRouteRequest;
+  DateTime? _liveRouteCalculatedAt;
+  DateTime? _liveRouteExpiresAt;
   String? _liveEtaText;
   double? _totalRoadDistanceKm;
 
@@ -122,9 +126,6 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
   GoogleMapController? _mapController;
   Set<Marker> _markers = {};
   Set<Polyline> _polylines = {};
-  BitmapDescriptor? _bikeIcon;
-  BitmapDescriptor? _autoIcon;
-  BitmapDescriptor? _carIcon;
 
   // Status Constants
   static const STATUS_SEARCHING = 'searching';
@@ -175,72 +176,23 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _isPrePickupTracking) _startApproachRouteTimer();
+      if (mounted && _rideStatus == STATUS_PICKED_UP) {
+        _updateRemainingDistance();
+        _startDistanceUpdateTimer();
+      }
     });
   }
 
   Future<void> _ensureTotalRoadDistance() async {
-    if (_totalRoadDistanceKm != null) return;
-
-    // Ride details/socket payloads carry the server's booked route distance.
-    // Prefer it over recalculating a fresh Directions route after booking.
-    if (ridesCache.isNotEmpty) {
-      final bookedDistance = double.tryParse(
-        ridesCache.first['ride_distance_km']?.toString() ?? '',
-      );
-      if (bookedDistance != null && bookedDistance > 0) {
-        if (mounted) setState(() => _totalRoadDistanceKm = bookedDistance);
-        return;
-      }
+    if (_totalRoadDistanceKm != null || ridesCache.isEmpty) return;
+    final bookedDistance = double.tryParse(
+      ridesCache.first['ride_distance_km']?.toString() ?? '',
+    );
+    if (bookedDistance != null && bookedDistance > 0 && mounted) {
+      setState(() => _totalRoadDistanceKm = bookedDistance);
     }
-
-    final appState = FFAppState();
-
-    double? pLat = appState.pickupLatitude;
-    double? pLng = appState.pickupLongitude;
-    double? dLat = appState.dropLatitude;
-    double? dLng = appState.dropLongitude;
-
-    if (pLat == null || pLng == null) return;
-
-    if (dLat == null || dLng == null) {
-      if (ridesCache.isNotEmpty) {
-        dLat =
-            double.tryParse(ridesCache[0]['drop_latitude']?.toString() ?? '');
-        dLng =
-            double.tryParse(ridesCache[0]['drop_longitude']?.toString() ?? '');
-      }
-    }
-
-    if (pLat != null && pLng != null && dLat != null && dLng != null) {
-      final roadDistance = await RouteDistanceService().getDrivingDistanceKm(
-        originLat: pLat,
-        originLng: pLng,
-        destLat: dLat,
-        destLng: dLng,
-      );
-      if (roadDistance != null && mounted) {
-        setState(() => _totalRoadDistanceKm = roadDistance);
-      }
-    }
-  }
-
-  Future<void> _loadVehicleIconsIfNeeded() async {
-    if (_bikeIcon != null) return;
-    try {
-      final config = const ImageConfiguration(size: Size(48, 48));
-      final results = await Future.wait([
-        BitmapDescriptor.asset(config, 'assets/images/bike.png'),
-        BitmapDescriptor.asset(config, 'assets/images/auto.png'),
-        BitmapDescriptor.asset(config, 'assets/images/car.png'),
-      ]);
-      if (mounted) {
-        _bikeIcon = results[0];
-        _autoIcon = results[1];
-        _carIcon = results[2];
-      }
-    } catch (e) {
-      debugPrint('Error loading vehicle icons: $e');
-    }
+    // Wait for the booking payload if it has not arrived. A separate Directions
+    // request could select a different route than the booked Google route.
   }
 
   List<LatLng> _decodePolyline(String encoded) {
@@ -402,27 +354,13 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
 
   Future<void> _addMarkers() async {
     final appState = FFAppState();
-    final pickupLat = appState.pickupLatitude;
-    final pickupLng = appState.pickupLongitude;
-    final dropLat = appState.dropLatitude ??
-        (ridesCache.isNotEmpty
-            ? double.tryParse(ridesCache[0]['drop_latitude']?.toString() ?? '')
-            : null);
-    final dropLng = appState.dropLongitude ??
-        (ridesCache.isNotEmpty
-            ? double.tryParse(ridesCache[0]['drop_longitude']?.toString() ?? '')
-            : null);
+    final ride = ridesCache.isNotEmpty ? ridesCache.first : <String, dynamic>{};
+    final dropLat = double.tryParse(ride['drop_latitude']?.toString() ?? '') ??
+        appState.dropLatitude;
+    final dropLng = double.tryParse(ride['drop_longitude']?.toString() ?? '') ??
+        appState.dropLongitude;
 
     final newMarkers = <Marker>{};
-
-    // Pickup (green)
-    if (pickupLat != null && pickupLng != null) {
-      newMarkers.add(Marker(
-        markerId: const MarkerId('pickup'),
-        position: LatLng(pickupLat, pickupLng),
-        icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
-      ));
-    }
 
     // Drop (red)
     if (dropLat != null && dropLng != null) {
@@ -439,17 +377,10 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
       final dLat = double.tryParse(ride['driver_latitude']?.toString() ?? '');
       final dLng = double.tryParse(ride['driver_longitude']?.toString() ?? '');
       if (dLat != null && dLng != null) {
-        await _loadVehicleIconsIfNeeded();
+        final driverIcons = await AdminDriverMarkers.load();
         final vtId = getJsonField(ride, r'''$.vehicle_type_id''');
         final vt = vtId is int ? vtId : int.tryParse(vtId?.toString() ?? '');
-        final orangeIcon =
-            BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueOrange);
-        final driverIcon = (vt == 1
-                ? _autoIcon
-                : vt == 2
-                    ? _bikeIcon
-                    : _carIcon) ??
-            orangeIcon;
+        final driverIcon = AdminDriverMarkers.forType(driverIcons, vt);
         newMarkers.add(Marker(
           markerId: const MarkerId('driver'),
           position: LatLng(dLat, dLng),
@@ -515,8 +446,68 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
     }
   }
 
+  Future<void> _ensureBookedRoute() async {
+    if (ridesCache.isEmpty) return;
+    final ride = ridesCache.first;
+    final breakdown = ride['fare_breakdown'];
+    var encoded = ((breakdown is Map ? breakdown['route_polyline'] : null) ??
+        ride['route_polyline'])?.toString();
+    if (encoded == null || encoded.isEmpty) {
+      final lat = double.tryParse(ride['drop_latitude']?.toString() ?? '');
+      final lng = double.tryParse(ride['drop_longitude']?.toString() ?? '');
+      if (lat == null || lng == null) return;
+      try {
+        final response = await PreviewRideLocationRouteCall.call(
+          rideId: widget.rideId,
+          token: FFAppState().accessToken,
+          latitude: lat,
+          longitude: lng,
+          editPickup: false,
+        );
+        if (!mounted || !response.succeeded || ridesCache.isEmpty ||
+            ridesCache.first['drop_latitude'] != ride['drop_latitude'] ||
+            ridesCache.first['drop_longitude'] != ride['drop_longitude'] ||
+            ridesCache.first['pickup_latitude'] != ride['pickup_latitude'] ||
+            ridesCache.first['pickup_longitude'] != ride['pickup_longitude']) return;
+        encoded = getJsonField(response.jsonBody, r'$.data.route_polyline')?.toString();
+        if (encoded != null && encoded.isNotEmpty) {
+          final current = Map<String, dynamic>.from(ridesCache.first);
+          final old = current['fare_breakdown'];
+          current['fare_breakdown'] = {
+            if (old is Map) ...Map<String, dynamic>.from(old),
+            'route_polyline': encoded,
+          };
+          ridesCache = [current];
+        }
+      } catch (_) {
+        return;
+      }
+    }
+    if (encoded == null || encoded.isEmpty || !mounted) return;
+    try {
+      final points = _decodePolyline(encoded);
+      if (points.length < 2) return;
+      setState(() {
+        _polylines.removeWhere((line) => line.polylineId.value == 'booked_trip');
+        _polylines.add(Polyline(
+          polylineId: const PolylineId('booked_trip'),
+          points: points,
+          color: const Color(0xFFFF7B10),
+          width: 5,
+        ));
+      });
+    } catch (_) {
+      // Ignore malformed route data.
+    }
+  }
+
   /// Fetches directions and updates polyline. [fitCamera] when false avoids fighting user pan/zoom during live updates.
   Future<void> _getRoutePolyline({bool fitCamera = true}) async {
+    await _ensureBookedRoute();
+    if (!mounted) return;
+    if (_rideStatus == STATUS_PICKED_UP) {
+      unawaited(_updateRemainingDistance());
+    }
     final appState = FFAppState();
     double? fromLat, fromLng, toLat, toLng;
     final bool fullTripRoute =
@@ -528,26 +519,81 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         fromLat = double.tryParse(ride['driver_latitude']?.toString() ?? '');
         fromLng = double.tryParse(ride['driver_longitude']?.toString() ?? '');
       }
-      toLat = appState.pickupLatitude;
-      toLng = appState.pickupLongitude;
+      toLat = (ridesCache.isNotEmpty
+              ? double.tryParse(
+                  ridesCache.first['pickup_latitude']?.toString() ?? '')
+              : null) ??
+          appState.pickupLatitude;
+      toLng = (ridesCache.isNotEmpty
+              ? double.tryParse(
+                  ridesCache.first['pickup_longitude']?.toString() ?? '')
+              : null) ??
+          appState.pickupLongitude;
     } else if (fullTripRoute) {
-      fromLat = appState.pickupLatitude;
-      fromLng = appState.pickupLongitude;
-      toLat = appState.dropLatitude ??
-          (ridesCache.isNotEmpty
-              ? double.tryParse(
-                  ridesCache[0]['drop_latitude']?.toString() ?? '')
-              : null);
-      toLng = appState.dropLongitude ??
-          (ridesCache.isNotEmpty
-              ? double.tryParse(
-                  ridesCache[0]['drop_longitude']?.toString() ?? '')
-              : null);
+      final ride =
+          ridesCache.isNotEmpty ? ridesCache.first : <String, dynamic>{};
+      fromLat = double.tryParse(ride['pickup_latitude']?.toString() ?? '') ??
+          appState.pickupLatitude;
+      fromLng = double.tryParse(ride['pickup_longitude']?.toString() ?? '') ??
+          appState.pickupLongitude;
+      toLat = double.tryParse(ride['drop_latitude']?.toString() ?? '') ??
+          appState.dropLatitude;
+      toLng = double.tryParse(ride['drop_longitude']?.toString() ?? '') ??
+          appState.dropLongitude;
     } else {
       return;
     }
 
     if (fromLat == null || fromLng == null || toLat == null || toLng == null) {
+      return;
+    }
+
+    if (fullTripRoute && ridesCache.isNotEmpty) {
+      final ride = ridesCache.first;
+      final fareBreakdown = ride['fare_breakdown'];
+      final encodedRoute =
+          ((fareBreakdown is Map ? fareBreakdown['route_polyline'] : null) ??
+                  ride['route_polyline'])
+              ?.toString();
+      if (encodedRoute != null && encodedRoute.isNotEmpty) {
+        final bookedPoints = _decodePolyline(encodedRoute);
+        if (bookedPoints.isNotEmpty) {
+          final bookedDistance = double.tryParse(
+            ride['ride_distance_km']?.toString() ?? '',
+          );
+          if (!mounted) return;
+          setState(() {
+            _polylines
+              ..clear()
+              ..add(Polyline(
+                polylineId: const PolylineId('route'),
+                points: bookedPoints,
+                color: const Color(0xFFFF7B10),
+                width: 5,
+                geodesic: true,
+              ));
+            if (bookedDistance != null && bookedDistance > 0) {
+              _totalRoadDistanceKm = bookedDistance;
+            }
+          });
+          if (fitCamera && _mapController != null) {
+            await Future.delayed(const Duration(milliseconds: 300));
+            if (mounted) {
+              _animateCameraToBounds(
+                bookedPoints,
+                paddingPx: _mapFitPaddingPx(),
+              );
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    // The booked trip must use its saved route. Only the separate
+    // driver-to-pickup approach may request directions from the device.
+    if (fullTripRoute) {
+      if (mounted) setState(() => _polylines.clear());
       return;
     }
 
@@ -578,26 +624,15 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         final distanceMeters = leg['distance']?['value'] ?? 0;
         roadDistance = (distanceMeters is num) ? distanceMeters / 1000.0 : null;
         etaText = leg['duration']?['text'] as String?;
-
-        if (_totalRoadDistanceKm == null) {
-          final dLat = appState.dropLatitude ??
-              (ridesCache.isNotEmpty
-                  ? double.tryParse(
-                      ridesCache[0]['drop_latitude']?.toString() ?? '')
-                  : null);
-          if (fromLat == appState.pickupLatitude && toLat == dLat) {
-            _totalRoadDistanceKm = roadDistance;
-          }
-        }
       }
 
       if (!mounted) return;
 
       setState(() {
+        _polylines.removeWhere((line) => line.polylineId.value == 'approach');
         _polylines
-          ..clear()
           ..add(Polyline(
-            polylineId: const PolylineId('route'),
+            polylineId: const PolylineId('approach'),
             points: points,
             color: const Color(0xFFFF7B10),
             width: 5,
@@ -631,6 +666,8 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
     if (status == 'started' ||
         status == 'in_progress' ||
         status == 'picked_up' ||
+        status == 'on_trip' ||
+        status == 'qr_scanned' ||
         status == 'ontrip' ||
         status == 'trip_started') {
       _rideStatus = STATUS_PICKED_UP;
@@ -813,20 +850,22 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
   }
 
   Future<void> _refreshNearbyDriverMarkers() async {
+    if (!mounted || _rideStatus != STATUS_SEARCHING) return;
     final appState = FFAppState();
     final pickupLat = appState.pickupLatitude;
     final pickupLng = appState.pickupLongitude;
     if (pickupLat == null || pickupLng == null) return;
 
     try {
-      await _loadVehicleIconsIfNeeded();
+      final driverIcons = await AdminDriverMarkers.load();
       final response = await GetNearbyDriversCall.call(
         lat: pickupLat,
         lon: pickupLng,
         radius: 5.0,
         token: appState.accessToken,
       );
-      if (!response.succeeded || !mounted) return;
+      if (!response.succeeded || !mounted || _rideStatus != STATUS_SEARCHING)
+        return;
 
       final allDrivers =
           (getJsonField(response.jsonBody, r'''$.data''') as List?)?.toList() ??
@@ -839,8 +878,6 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         targetVt = 1;
       else if (category == 'car') targetVt = 3;
 
-      final orangeIcon =
-          BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueOrange);
       final driverMarkers = <Marker>{};
       int idx = 0;
 
@@ -858,12 +895,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         final lngVal =
             lng is num ? lng.toDouble() : double.tryParse(lng.toString());
         if (latVal == null || lngVal == null) continue;
-        final driverIcon = (driverVt == 1
-                ? _autoIcon
-                : driverVt == 2
-                    ? _bikeIcon
-                    : _carIcon) ??
-            orangeIcon;
+        final driverIcon = AdminDriverMarkers.forType(driverIcons, driverVt);
         driverMarkers.add(Marker(
           markerId: MarkerId('nearby_$idx'),
           position: LatLng(latVal, lngVal),
@@ -874,7 +906,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         idx++;
       }
 
-      if (mounted) {
+      if (mounted && _rideStatus == STATUS_SEARCHING) {
         setState(() {
           _markers.removeWhere((m) => m.markerId.value.startsWith('nearby_'));
           _markers.addAll(driverMarkers);
@@ -952,10 +984,12 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         token: FFAppState().accessToken,
       );
       if (!mounted || !response.succeeded) return;
-      final rideData = getJsonField(response.jsonBody, r'$.data') ?? response.jsonBody;
+      final rideData =
+          getJsonField(response.jsonBody, r'$.data') ?? response.jsonBody;
       if (rideData is! Map) return;
       final m = Map<String, dynamic>.from(rideData);
-      final raw = (m['ride_status'] ?? m['status'])?.toString().toLowerCase().trim();
+      final raw =
+          (m['ride_status'] ?? m['status'])?.toString().toLowerCase().trim();
       // Same status as last processed: nothing to re-run (avoids restarting route
       // timers / map refreshes every 10 s).
       if (raw == null || raw == _lastProcessedRawStatus) return;
@@ -972,6 +1006,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
     try {
       socket?.off('ride_updated');
       socket?.off('ride_location_updated');
+      socket?.off('live_ride_route');
       socket?.off('no_driver_found');
       socket?.off('ride_expired');
       socket?.off('ride_completed');
@@ -1046,23 +1081,39 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         if (ridesCache.isEmpty) return;
         setState(() {
           final cur = Map<String, dynamic>.from(ridesCache.first);
+          if (m['fare_breakdown'] is Map) {
+            cur['fare_breakdown'] = m['fare_breakdown'];
+            cur.remove('route_polyline');
+          }
           if (m['pickup_updated'] == true) {
             if (m['pickup_latitude'] != null) {
               cur['pickup_latitude'] = m['pickup_latitude'];
+              FFAppState().pickupLatitude =
+                  double.tryParse(m['pickup_latitude'].toString());
             }
             if (m['pickup_longitude'] != null) {
               cur['pickup_longitude'] = m['pickup_longitude'];
+              FFAppState().pickupLongitude =
+                  double.tryParse(m['pickup_longitude'].toString());
             }
             if (m['pickup_location_address'] != null) {
               cur['pickup_location_address'] = m['pickup_location_address'];
             }
           }
           if (m['drop_updated'] == true) {
+            _lastLiveRouteRequest = null;
+            _liveRouteCalculatedAt = null;
+            _liveRouteExpiresAt = null;
+            _currentRemainingDistance = null;
             if (m['drop_latitude'] != null) {
               cur['drop_latitude'] = m['drop_latitude'];
+              FFAppState().dropLatitude =
+                  double.tryParse(m['drop_latitude'].toString());
             }
             if (m['drop_longitude'] != null) {
               cur['drop_longitude'] = m['drop_longitude'];
+              FFAppState().dropLongitude =
+                  double.tryParse(m['drop_longitude'].toString());
             }
             if (m['drop_location_address'] != null) {
               cur['drop_location_address'] = m['drop_location_address'];
@@ -1087,11 +1138,18 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
             _estimatedFare = double.tryParse(ef.toString()) ?? _estimatedFare;
           }
         });
+        setState(() => _polylines.clear());
         _initializeMap();
         _ensureTotalRoadDistance();
         if (_rideStatus == STATUS_PICKED_UP) {
           _updateRemainingDistance();
         }
+      });
+
+      socket!.on('live_ride_route', (data) {
+        if (data is! Map || !mounted) return;
+        final rideId = int.tryParse(data['ride_id']?.toString() ?? '');
+        if (rideId == widget.rideId) _applyLiveRoute(data);
       });
 
       // Scan-to-Book flow: location_update, ride_completed
@@ -1150,7 +1208,8 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         final st = (m['ride_status'] ?? 'expired').toString();
         _processRideUpdate({
           'id': widget.rideId,
-          'ride_status': _NO_DRIVER_STATUSES.contains(st.toLowerCase()) ? st : 'expired',
+          'ride_status':
+              _NO_DRIVER_STATUSES.contains(st.toLowerCase()) ? st : 'expired',
         });
       });
 
@@ -1175,7 +1234,8 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
 
       print('🔄 Processing Status: "$status"');
       _lastProcessedRawStatus = status;
-      final isNoDriverEnd = status != null && _NO_DRIVER_STATUSES.contains(status);
+      final isNoDriverEnd =
+          status != null && _NO_DRIVER_STATUSES.contains(status);
 
       bool navigateToComplete = false;
       String previousStatus = _rideStatus;
@@ -1260,6 +1320,8 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         } else if (status == 'started' ||
             status == 'picked_up' ||
             status == 'in_progress' ||
+            status == 'on_trip' ||
+            status == 'qr_scanned' ||
             status == 'ontrip' ||
             status == 'trip_started') {
           _stopApproachRouteTimer();
@@ -1327,75 +1389,93 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
     }
   }
 
-  // ... (Distance Math Helpers - Unchanged) ...
-  void _updateRemainingDistance() {
-    if (ridesCache.isEmpty) return;
+  Future<void> _updateRemainingDistance() async {
+    if (!mounted || _rideStatus != STATUS_PICKED_UP || _liveRouteInFlight)
+      return;
+    final now = DateTime.now();
+    if (_lastLiveRouteRequest != null &&
+        now.difference(_lastLiveRouteRequest!) < const Duration(seconds: 10))
+      return;
+    _lastLiveRouteRequest = now;
+    _liveRouteInFlight = true;
     try {
-      final ride = ridesCache[0];
-      final driverLat = ride['driver_latitude'];
-      final driverLng = ride['driver_longitude'];
-      final dropLat = ride['drop_latitude'];
-      final dropLng = ride['drop_longitude'];
-
-      if (driverLat != null &&
-          driverLng != null &&
-          dropLat != null &&
-          dropLng != null) {
-        double newDistance = _calculateDistance(
-          double.parse(driverLat.toString()),
-          double.parse(driverLng.toString()),
-          double.parse(dropLat.toString()),
-          double.parse(dropLng.toString()),
-        );
-        if (mounted) setState(() => _currentRemainingDistance = newDistance);
+      final response = await RiderLiveRouteCall.call(
+        rideId: widget.rideId,
+        token: FFAppState().accessToken,
+      );
+      if (!mounted || _rideStatus != STATUS_PICKED_UP) return;
+      final data = getJsonField(response.jsonBody, r'$.data');
+      if (response.succeeded && data is Map) {
+        _applyLiveRoute(data);
+      } else {
+        _clearExpiredLiveRoute();
       }
     } catch (e) {
-      print('Error updating distance: $e');
+      debugPrint('Live route unavailable: $e');
+      _clearExpiredLiveRoute();
+    } finally {
+      _liveRouteInFlight = false;
     }
   }
 
-  double _calculateDistance(
-      double lat1, double lon1, double lat2, double lon2) {
-    const double earthRadius = 6371; // km
-    double dLat = _toRadians(lat2 - lat1);
-    double dLon = _toRadians(lon2 - lon1);
-    double a = (_sin(dLat / 2) * _sin(dLat / 2)) +
-        _cos(_toRadians(lat1)) *
-            _cos(_toRadians(lat2)) *
-            (_sin(dLon / 2) * _sin(dLon / 2));
-    double c = 2 * _asin(_sqrt(a));
-    return earthRadius * c;
-  }
-
-  double _toRadians(double degrees) => degrees * (3.141592653589793 / 180.0);
-  double _sin(double x) {
-    double r = x;
-    double t = x;
-    for (int n = 1; n <= 10; n++) {
-      t *= -x * x / ((2 * n) * (2 * n + 1));
-      r += t;
+  void _clearExpiredLiveRoute() {
+    if (!mounted || _rideStatus != STATUS_PICKED_UP) return;
+    if (_liveRouteExpiresAt == null ||
+        !_liveRouteExpiresAt!.isAfter(DateTime.now())) {
+      setState(() => _currentRemainingDistance = null);
     }
-    return r;
   }
 
-  double _cos(double x) {
-    double r = 1;
-    double t = 1;
-    for (int n = 1; n <= 10; n++) {
-      t *= -x * x / ((2 * n - 1) * (2 * n));
-      r += t;
+  void _applyLiveRoute(Map<dynamic, dynamic> data) {
+    if (!mounted || _rideStatus != STATUS_PICKED_UP) return;
+    final calculated =
+        DateTime.tryParse(data['calculated_at']?.toString() ?? '');
+    final expires = DateTime.tryParse(data['expires_at']?.toString() ?? '');
+    final distance = double.tryParse(data['distance_km']?.toString() ?? '');
+    if (calculated == null ||
+        expires == null ||
+        !expires.isAfter(DateTime.now()) ||
+        distance == null ||
+        distance < 0 ||
+        (distance == 0 && data['route_source'] != 'google_navigation_sdk') ||
+        (_liveRouteCalculatedAt != null &&
+            !calculated.isAfter(_liveRouteCalculatedAt!))) return;
+    if (ridesCache.isNotEmpty) {
+      final ride = ridesCache.first;
+      final lat = double.tryParse(ride['drop_latitude']?.toString() ?? '');
+      final lng = double.tryParse(ride['drop_longitude']?.toString() ?? '');
+      final routeLat =
+          double.tryParse(data['destination_latitude']?.toString() ?? '');
+      final routeLng =
+          double.tryParse(data['destination_longitude']?.toString() ?? '');
+      if (lat != null &&
+          lng != null &&
+          routeLat != null &&
+          routeLng != null &&
+          ((lat - routeLat).abs() > 0.000001 ||
+              (lng - routeLng).abs() > 0.000001)) return;
     }
-    return r;
+    final encoded = data['route_polyline']?.toString();
+    final points = encoded == null ? <LatLng>[] : _decodePolyline(encoded);
+    final duration = data['duration_min'];
+    setState(() {
+      _liveRouteCalculatedAt = calculated;
+      _liveRouteExpiresAt = expires;
+      _currentRemainingDistance = distance;
+      if (duration != null) _liveEtaText = '$duration min';
+      if (points.isNotEmpty) {
+        _polylines
+          ..clear()
+          ..add(Polyline(
+            polylineId: const PolylineId('route'),
+            points: points,
+            color: const Color(0xFFFF7B10),
+            width: 5,
+            geodesic: true,
+          ));
+      }
+    });
   }
-
-  double _sqrt(double x) {
-    if (x < 0) return 0;
-    double g = x / 2;
-    for (int i = 0; i < 10; i++) g = (g + x / g) / 2;
-    return g;
-  }
-
-  double _asin(double x) => x + (x * x * x) / 6 + (3 * x * x * x * x * x) / 40;
 
   // ... (Keep existing Navigation & Fetch Driver logic) ...
   Future<void> _handleCompletedRideNavigation(
@@ -1882,11 +1962,18 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
                 shadowColor: Colors.black26,
                 shape: const CircleBorder(),
                 child: IconButton(
-                  tooltip: 'Show full route',
+                  tooltip: 'Current location',
                   onPressed: () async {
                     try {
-                      await _initializeMap();
-                      if (mounted) _fitMapToRideContext();
+                      final controller = _mapController;
+                      if (controller == null) return;
+                      final position = await Geolocator.getCurrentPosition();
+                      final zoom = await controller.getZoomLevel();
+                      if (!mounted) return;
+                      await controller.animateCamera(CameraUpdate.newLatLngZoom(
+                        LatLng(position.latitude, position.longitude),
+                        zoom < 16 ? 16 : zoom,
+                      ));
                     } catch (e) {
                       debugPrint('Error refreshing map: $e');
                     }
@@ -1941,25 +2028,61 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
   static const String _supportNumber = '+919100088718';
   static const String _emergencyNumber = '112';
 
-  Future<void> _callEmergencySosApi() async {
+  Future<bool> _callEmergencySosApi() async {
     final userId = FFAppState().userid;
-    if (userId == 0) return;
+    if (userId == 0 || widget.rideId <= 0) return false;
     double lat = 0, lng = 0;
     try {
-      final pos = await Geolocator.getCurrentPosition();
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(timeLimit: Duration(seconds: 8)),
+      );
       lat = pos.latitude;
       lng = pos.longitude;
-    } catch (_) {}
+    } catch (_) {
+      try {
+        final pos = await Geolocator.getLastKnownPosition();
+        if (pos == null) return false;
+        lat = pos.latitude;
+        lng = pos.longitude;
+      } catch (_) {
+        return false;
+      }
+    }
     try {
-      await EmergencySosCall.call(
+      final response = await EmergencySosCall.call(
         rideId: widget.rideId,
         userId: userId,
         latitude: lat,
         longitude: lng,
         token: FFAppState().accessToken,
       );
+      return response.succeeded &&
+          EmergencySosCall.success(response.jsonBody) == true;
     } catch (e) {
       debugPrint('EmergencySos API error: $e');
+      return false;
+    }
+  }
+
+  Future<void> _reportSosAndCallSupport() async {
+    final report = _callEmergencySosApi();
+    final call = Uri(scheme: 'tel', path: _supportNumber);
+    try {
+      final opened = await launchUrl(call, mode: LaunchMode.externalApplication);
+      if (!opened && mounted) {
+        scaffoldKey.currentState?.showBottomSheet(
+          (_) => const SafeArea(child: Text('Unable to open the phone app. Call 112 for an emergency.')),
+        );
+      }
+    } catch (_) {
+      // Reporting the incident must still proceed if the dialer is unavailable.
+    }
+    final sent = await report;
+    if (!sent && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('SOS could not be sent. Call 112 if you need emergency assistance.'),
+        duration: Duration(seconds: 8),
+      ));
     }
   }
 
@@ -2136,6 +2259,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
           ],
         ),
         contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
+        actionsAlignment: MainAxisAlignment.end,
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -2143,32 +2267,10 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
                 style: GoogleFonts.inter(
                     color: FlutterFlowTheme.of(context).secondaryText)),
           ),
-          const Spacer(),
           FilledButton.icon(
             onPressed: () async {
               Navigator.pop(context);
-              _callEmergencySosApi();
-              _createSupportTicketForIncident(
-                  'SOS - Emergency support requested', 'SOS');
-              launchUrl(Uri(scheme: 'tel', path: _supportNumber),
-                  mode: LaunchMode.externalApplication);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Row(
-                      children: [
-                        Icon(Icons.check_circle, color: Colors.white, size: 20),
-                        SizedBox(width: 8),
-                        Expanded(
-                            child: Text(FFLocalizations.of(context)
-                                .getText('sos_calling'))),
-                      ],
-                    ),
-                    backgroundColor: Colors.green[700],
-                    behavior: SnackBarBehavior.floating,
-                  ),
-                );
-              }
+              await _reportSosAndCallSupport();
             },
             icon: Icon(Icons.phone, size: 18, color: Colors.white),
             label:
@@ -2303,6 +2405,88 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
         s == STATUS_PICKED_UP;
   }
 
+  void _showTripDetails() {
+    final ride = ridesCache.isNotEmpty ? ridesCache.first : null;
+    final app = FFAppState();
+    String field(List<String> keys, String fallback) {
+      for (final key in keys) {
+        final value = ride?[key]?.toString().trim();
+        if (value != null && value.isNotEmpty) return value;
+      }
+      return fallback;
+    }
+
+    final pickup = field(
+        ['pickup_location_address', 'pickup_address'], app.pickuplocation);
+    final drop =
+        field(['drop_location_address', 'drop_address'], app.droplocation);
+    final fare = field(['final_fare', 'estimated_fare'],
+        _estimatedFare > 0 ? _estimatedFare.toStringAsFixed(0) : '');
+    final distance = _totalRoadDistanceKm;
+    final payment = field(['payment_method', 'payment_type'], '');
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('Trip Details',
+                        style: TextStyle(
+                            fontSize: 20, fontWeight: FontWeight.w700)),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.trip_origin, color: Colors.green),
+                title: const Text('Pickup'),
+                subtitle: Text(pickup.isEmpty ? 'Not available yet' : pickup),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.location_on, color: Colors.red),
+                title: const Text('Drop'),
+                subtitle: Text(drop.isEmpty ? 'Not available yet' : drop),
+              ),
+              if (fare.isNotEmpty)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Fare'),
+                  trailing: Text('₹$fare'),
+                ),
+              if (distance != null && distance > 0)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Distance'),
+                  trailing: Text('${distance.toStringAsFixed(1)} km'),
+                ),
+              if (payment.isNotEmpty)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Payment'),
+                  trailing: Text(payment),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildBottomComponent(ScrollController scrollController) {
     if (_rideStatus == STATUS_SEARCHING) {
       final bottomInset = MediaQuery.paddingOf(context).bottom;
@@ -2316,6 +2500,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
             child: SearchingRideComponent(
               searchSeconds: _searchSeconds,
               onCancel: _showCancelDialog,
+              onTripDetails: _showTripDetails,
               declineCount: _declineCount,
               totalDriversNotified: _totalDriversNotified,
               estimatedFare: _estimatedFare,
@@ -2343,7 +2528,9 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
                   if (context.mounted) context.pop();
                 }
               : null,
-          onRebook: (_cancelledByDriver || _noDriversAvailable) ? _handleRebook : null,
+          onRebook: (_cancelledByDriver || _noDriversAvailable)
+              ? _handleRebook
+              : null,
           rebookingFee: 20,
           cancelledByDriver: _cancelledByDriver,
           title: _noDriversAvailable ? 'No drivers available right now' : null,
@@ -2355,6 +2542,7 @@ class _AutoBookWidgetState extends State<AutoBookWidget>
       );
     } else {
       return DriverDetailsComponent(
+        onTripDetails: _showTripDetails,
         isLoading: isLoadingDriver,
         driverDetails: driverDetails,
         driverId: ridesCache.isNotEmpty ? ridesCache[0]['driver_id'] : null,

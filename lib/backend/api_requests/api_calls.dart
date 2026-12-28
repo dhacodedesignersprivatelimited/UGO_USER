@@ -1236,10 +1236,11 @@ class CreateRazorpayOrderCall {
 
 /// GET /api/vehicle-types/getall-vehicle - Fetch all vehicle types for Our Services
 class GetVehicleTypesCall {
-  static Future<ApiCallResponse> call() async {
+  static Future<ApiCallResponse> call({bool available = true}) async {
     return ApiManager.instance.makeApiCall(
       callName: 'GetVehicleTypes',
-      apiUrl: '$_baseUrl/api/vehicle-types/getall-vehicle',
+      apiUrl:
+          '$_baseUrl/api/vehicle-types/getall-vehicle${available ? '?available=true' : ''}',
       callType: ApiCallType.GET,
       headers: {},
       params: {},
@@ -1766,6 +1767,55 @@ class GetRideDetailsCall {
       cache: false,
     );
   }
+}
+
+class RiderLiveRouteCall {
+  static Future<ApiCallResponse> call({
+    required int rideId,
+    required String token,
+  }) async {
+    return ApiManager.instance.makeApiCall(
+      callName: 'riderLiveRoute',
+      apiUrl: '$_baseUrl/api/rides/$rideId/remaining-route',
+      callType: ApiCallType.GET,
+      headers: {'Authorization': 'Bearer $token'},
+      params: {},
+      returnBody: true,
+      cache: false,
+    );
+  }
+}
+
+class PreviewRideLocationRouteCall {
+  static Future<ApiCallResponse> call({
+    required int rideId,
+    required String token,
+    required double latitude,
+    required double longitude,
+    required bool editPickup,
+  }) =>
+      ApiManager.instance.makeApiCall(
+        callName: 'previewRideLocationRoute',
+        apiUrl: '$_baseUrl/api/rides/$rideId/locations/preview',
+        callType: ApiCallType.POST,
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Content-Type': 'application/json'
+        },
+        params: {},
+        body: jsonEncode({
+          'latitude': latitude,
+          'longitude': longitude,
+          'edit_pickup': editPickup
+        }),
+        bodyType: BodyType.JSON,
+        returnBody: true,
+        encodeBodyUtf8: false,
+        decodeUtf8: false,
+        cache: false,
+        isStreamingApi: false,
+        alwaysAllowBody: true,
+      );
 }
 
 /// Rapido-style: rider updates pickup/drop mid-ride; backend emits `ride_updated` + slim `ride_location_updated` (coords, distance, estimated_fare, final_fare).
@@ -3180,6 +3230,7 @@ class EmergencySosCall {
       'user_id': userId,
       'latitude': latitude,
       'longitude': longitude,
+      'location': {'latitude': latitude, 'longitude': longitude},
     };
     return ApiManager.instance.makeApiCall(
       callName: 'EmergencySos',

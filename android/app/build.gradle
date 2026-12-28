@@ -31,6 +31,27 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+def mapsApiKey = System.getenv('UGO_MAPS_API_KEY') ?: localProperties.getProperty('MAPS_API_KEY', '')
+
+
+// Release builds must use the configured upload key and Maps key.
+def signingEnv = [storeFile: 'UGO_ANDROID_KEYSTORE_PATH', keyAlias: 'UGO_ANDROID_KEY_ALIAS',
+                  storePassword: 'UGO_ANDROID_KEYSTORE_PASSWORD', keyPassword: 'UGO_ANDROID_KEY_PASSWORD']
+signingEnv.each { property, envName ->
+    def value = System.getenv(envName)
+    if (value) keystoreProperties.setProperty(property, value)
+}
+def hasReleaseSigning = ['storeFile', 'keyAlias', 'storePassword', 'keyPassword'].every {
+    keystoreProperties.getProperty(it)?.trim()
+} && file(keystoreProperties.getProperty('storeFile')).isFile()
+def releaseRequested = gradle.startParameter.taskNames.any { it.toLowerCase(Locale.ROOT).contains('release') }
+if (releaseRequested && !hasReleaseSigning) {
+    throw new GradleException('Release signing is missing. Configure android/key.properties or UGO_ANDROID_KEYSTORE_* and key alias/password environment variables.')
+}
+if (releaseRequested && !mapsApiKey?.trim()) {
+    throw new GradleException('Maps key is missing. Set MAPS_API_KEY in android/local.properties or UGO_MAPS_API_KEY.')
+}
+
 android {
     namespace "com.ugotaxi_rajkumar.user"
     compileSdkVersion 36
@@ -74,19 +95,10 @@ android {
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
         multiDexEnabled true
+        manifestPlaceholders += [MAPS_API_KEY: mapsApiKey]
     }
 
-    // Produce architecture-specific APKs for direct distribution/testing.
-    // Keep both ARM architectures used by phones and x86_64 for emulators.
-    splits {
-        abi {
-            enable true
-            reset()
-            include 'armeabi-v7a', 'arm64-v8a', 'x86_64'
-            universalApk false
-        }
-    }
-
+    // Flutter controls ABI splitting through --split-per-abi.
     flavorDimensions "environment"
     productFlavors {
         live {
@@ -102,6 +114,9 @@ android {
 
     signingConfigs {
         release {
+            if (System.getenv('UGO_SKIP_CRASHLYTICS_UPLOAD') == 'true') {
+                firebaseCrashlytics { mappingFileUploadEnabled false }
+            }
             keyAlias keystoreProperties['keyAlias']
             keyPassword keystoreProperties['keyPassword']
             storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null

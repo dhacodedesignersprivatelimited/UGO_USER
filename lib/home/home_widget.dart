@@ -563,13 +563,10 @@ class _HomeWidgetState extends State<HomeWidget>
                 )),
       );
     }
-    final vehicles = _vehicleTypes.isEmpty
-        ? [
-            {'id': 2, 'name': 'bike', 'image': null},
-            {'id': 1, 'name': 'auto', 'image': null},
-            {'id': 3, 'name': 'car', 'image': null},
-          ]
-        : _vehicleTypes;
+    final vehicles = _vehicleTypes;
+    if (vehicles.isEmpty) {
+      return const Text('No ride categories are currently available.');
+    }
 
     // Build display items: 1 vehicle -> [ComingSoon, Vehicle, ComingSoon]
     // 2 vehicles -> [V1, V2, ComingSoon]; 3+ -> all vehicles, then fill to multiple of 3 with ComingSoon

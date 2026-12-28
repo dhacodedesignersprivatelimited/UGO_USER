@@ -55,18 +55,14 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
 
   // Computed total
   double get totalAmount => _calculatedFare + _selectedTip;
+  int? _assignedAdminVehicleId;
   final appState = FFAppState();
 
   @override
   void initState() {
     super.initState();
     _model = createModel(context, () => DriverDetailsModel());
-    _fetchDriverDetails();
-
-    // Calculate fare immediately after build (ride created on tap Continue)
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _loadDistanceAndFare();
-    });
+    _loadDriverAndFare();
   }
 //   Future<void> _createRide() async {
 //   try {
@@ -83,7 +79,7 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
 //       pickupLongitude: appState.pickupLongitude!,
 //       dropLatitude: appState.dropLatitude!,
 //       dropLongitude: appState.dropLongitude!,
-//       adminVehicleId: widget.vehicleType ?? 1,
+//       adminVehicleId: _assignedAdminVehicleId ?? widget.vehicleType ?? 1,
 //       estimatedFare: totalAmount.toStringAsFixed(2),
 //       rideStatus: 'qr_scan',
 //       // driverId: widget.driverId,
@@ -194,7 +190,17 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
 
   // --- 1. Load Data & Calculate Fare ---
 
-  Future<void> _fetchDriverDetails() async {
+  Future<void> _loadDriverAndFare() async {
+    final loaded = await _fetchDriverDetails();
+    if (!mounted) return;
+    if (!loaded) {
+      _setFareLoadError('Could not verify the driver vehicle category. Please try again.');
+      return;
+    }
+    await _loadDistanceAndFare();
+  }
+
+  Future<bool> _fetchDriverDetails() async {
     try {
       final response = await GetDriverDetailsCall.call(
         driverId: widget.driverId,
@@ -204,12 +210,16 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
         setState(() {
           if (response.succeeded) {
             _driverData = response.jsonBody;
+            _assignedAdminVehicleId = int.tryParse(
+                getJsonField(response.jsonBody, r'$.data.admin_vehicle_id')?.toString() ?? '');
           }
           _isLoading = false;
         });
       }
+      return response.succeeded;
     } catch (e) {
       if (mounted) setState(() => _isLoading = false);
+      return false;
     }
   }
 
@@ -234,7 +244,7 @@ class _DriverDetailsWidgetState extends State<DriverDetailsWidget> {
       return;
     }
 
-    final adminVehicleId = widget.vehicleType;
+    final adminVehicleId = _assignedAdminVehicleId ?? widget.vehicleType;
     if (adminVehicleId == null || adminVehicleId <= 0) {
       _setFareLoadError(
           'Could not identify this driver’s vehicle. Please scan the driver QR again.');

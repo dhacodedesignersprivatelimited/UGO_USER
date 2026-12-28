@@ -1,5 +1,6 @@
 import '/backend/api_requests/api_calls.dart';
 import '/core/app_config.dart';
+import '/services/admin_driver_markers.dart';
 import '/flutter_flow/flutter_flow_google_map.dart'
     show GoogleMapStyle, googleMapStyleStrings;
 import '/flutter_flow/flutter_flow_util.dart' hide LatLng;
@@ -8,8 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
-import 'package:http/http.dart' as http;
-import 'dart:math' show cos, sqrt, asin, sin, min;
+import 'dart:math' show min;
 import 'dart:async';
 import 'package:razorpay_flutter/razorpay_flutter.dart';
 import 'package:ugouser/config/payment_config.dart';
@@ -26,7 +26,7 @@ class AvaliableOptionsWidget extends StatefulWidget {
 }
 
 class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   final scaffoldKey = GlobalKey<ScaffoldState>();
 
   // Animation
@@ -36,6 +36,11 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   String? selectedVehicleType;
   bool isLoadingRide = false;
   bool isCalculatingRoute = false;
+  int _quoteRequest = 0;
+  Timer? _fareRefreshTimer;
+  DateTime? _lastFareRefresh;
+  bool _quoteInFlight = false;
+  Completer<void>? _quoteCompletion;
 
   // Map
   GoogleMapController? mapController;
@@ -43,8 +48,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   Set<Polyline> polylines = {};
 
   // Route Data
-  double? googleDistanceKm;
-  String? googleDuration;
   double? _fareQuoteDistanceKm;
   int? _fareQuoteDurationMin;
   String? _fareRouteQuoteToken;
@@ -56,10 +59,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   String selectedPaymentMethod = 'Cash'; // Default
 
   // Vehicle marker icons (1=auto, 2=bike, 3=car) - distinct Uber-style icons
-  BitmapDescriptor? _bikeIcon;
-  BitmapDescriptor? _autoIcon;
-  BitmapDescriptor? _carIcon;
-  final Map<int, BitmapDescriptor> _vehicleMarkerIcons = {};
 
   // Razorpay & Wallet
   late Razorpay _razorpay;
@@ -76,6 +75,12 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _fareRefreshTimer = Timer.periodic(const Duration(seconds: 45), (_) {
+      if (mounted && ModalRoute.of(context)?.isCurrent == true && !isLoadingRide) {
+        _loadServerFareQuotes(background: true);
+      }
+    });
     selectedPaymentMethod =
         _formatPaymentMethod(FFAppState().selectedPaymentMethod);
 
@@ -116,8 +121,18 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
 
   @override
   void dispose() {
+    _fareRefreshTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _razorpay.clear();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted && !isLoadingRide &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      _loadServerFareQuotes(background: true);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -126,7 +141,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
 
   Future<void> _initializeMap() async {
     await _addMarkers();
-    await _getRoutePolyline();
+    await _loadServerFareQuotes();
   }
 
   Future<void> _addMarkers() async {
@@ -159,46 +174,12 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     }
   }
 
-  Future<void> _loadVehicleIconsIfNeeded() async {
-    if (_bikeIcon != null && _vehicleMarkerIcons.isNotEmpty) return;
-    try {
-      final config = ImageConfiguration(size: Size(48, 48));
-      final results = await Future.wait([
-        BitmapDescriptor.asset(config, 'assets/images/bike.png'),
-        BitmapDescriptor.asset(config, 'assets/images/auto.png'),
-        BitmapDescriptor.asset(config, 'assets/images/car.png'),
-      ]);
-      if (mounted) {
-        _bikeIcon = results[0];
-        _autoIcon = results[1];
-        _carIcon = results[2];
-      }
-      final typesResponse = await GetVehicleTypesCall.call();
-      final types = GetVehicleTypesCall.vehicles(typesResponse.jsonBody) ?? [];
-      for (final item in types) {
-        if (item is! Map) continue;
-        final idValue = item['id'];
-        final id = idValue is int ? idValue : int.tryParse('$idValue');
-        final markerPath = item['driver_marker_icon']?.toString();
-        if (id == null || markerPath == null || markerPath.trim().isEmpty) continue;
-        try {
-          final response = await http.get(Uri.parse(AppConfig.resolveMediaUrl(markerPath)));
-          if (response.statusCode == 200 && response.bodyBytes.isNotEmpty && mounted) {
-            _vehicleMarkerIcons[id] = BitmapDescriptor.bytes(response.bodyBytes, imagePixelRatio: 2);
-          }
-        } catch (_) {
-          // Keep the bundled vehicle icon when a custom marker is unavailable.
-        }
-      }
-    } catch (e) {
-      print('❌ Error loading vehicle icons: $e');
-    }
-  }
+
 
   Future<Set<Marker>> _buildDriverMarkers(FFAppState appState) async {
     final result = <Marker>{};
     try {
-      await _loadVehicleIconsIfNeeded();
+      final driverIcons = await AdminDriverMarkers.load();
 
       final response = await GetAllDriversCall.call(
         token: appState.accessToken,
@@ -210,8 +191,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       final filtered = _filterDriversByVehicleType(
           allDrivers, appState.selectedRideCategory);
 
-      final orangeIcon =
-          BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueOrange);
 
       int index = 0;
       for (final d in filtered) {
@@ -238,12 +217,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                 : vt == 3
                     ? 'car'
                     : 'ride';
-        final driverIcon = _vehicleMarkerIcons[vt] ?? (vt == 1
-                ? _autoIcon
-                : vt == 2
-                    ? _bikeIcon
-                    : _carIcon) ??
-            orangeIcon;
+        final driverIcon = AdminDriverMarkers.forType(driverIcons, vt);
         final name =
             '${getJsonField(d, r'''$.first_name''') ?? ''} ${getJsonField(d, r'''$.last_name''') ?? ''}'
                 .trim();
@@ -262,74 +236,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       print('❌ Error adding driver markers: $e');
     }
     return result;
-  }
-
-  Future<void> _getRoutePolyline() async {
-    final appState = FFAppState();
-    if (appState.pickupLatitude == null || appState.dropLatitude == null)
-      return;
-
-    setState(() => isCalculatingRoute = true);
-
-    try {
-      final String url = 'https://maps.googleapis.com/maps/api/directions/json?'
-          'origin=${appState.pickupLatitude},${appState.pickupLongitude}'
-          '&destination=${appState.dropLatitude},${appState.dropLongitude}'
-          '&mode=driving'
-          '&key=${AppConfig.googleMapsApiKey}';
-
-      final response = await http.get(Uri.parse(url));
-
-      if (response.statusCode == 200) {
-        final json = jsonDecode(response.body);
-
-        if (json['status'] == 'OK' && json['routes'].isNotEmpty) {
-          final route = json['routes'][0];
-          final leg = route['legs'][0];
-          final points = _decodePolyline(route['overview_polyline']['points']);
-
-          setState(() {
-            googleDistanceKm = leg['distance']['value'] / 1000.0;
-            googleDuration = leg['duration']['text'];
-
-            polylines.clear();
-            polylines.add(Polyline(
-              polylineId: const PolylineId('route'),
-              points: points,
-              color: Colors.orange,
-              width: 4,
-              geodesic: true,
-            ));
-            isCalculatingRoute = false;
-          });
-
-          if (mapController != null && points.isNotEmpty) {
-            // Wait slightly for map to render before zooming
-            await Future.delayed(const Duration(milliseconds: 300));
-            _animateCameraToBounds(points);
-          }
-        }
-      }
-    } catch (e) {
-      print('❌ Route Error: $e');
-      _useFallbackDistance();
-    }
-  }
-
-  void _useFallbackDistance() {
-    final appState = FFAppState();
-    if (appState.pickupLatitude != null && appState.dropLatitude != null) {
-      setState(() {
-        googleDistanceKm = calculateDistance(
-          appState.pickupLatitude!,
-          appState.pickupLongitude!,
-          appState.dropLatitude!,
-          appState.dropLongitude!,
-        );
-        googleDuration = 'Estimated';
-        isCalculatingRoute = false;
-      });
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -367,7 +273,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       final availableDrivers = _filterDriversByVehicleType(
           allDrivers, FFAppState().selectedRideCategory);
       final merged = _mergeDriverCountsIntoVehicles(vehicles, availableDrivers);
-      await _loadServerFareQuotes();
       return merged;
     } catch (e) {
       print('❌ Error fetching vehicles: $e');
@@ -375,7 +280,11 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     return [];
   }
 
-  Future<void> _loadServerFareQuotes() async {
+  Future<void> _loadServerFareQuotes({bool background = false}) async {
+    if (_quoteInFlight) {
+      await _quoteCompletion?.future;
+      return;
+    }
     final appState = FFAppState();
     final pickupLat = appState.pickupLatitude;
     final pickupLng = appState.pickupLongitude;
@@ -388,10 +297,20 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       return;
     }
 
-    _serverFareQuotes.clear();
-    _fareQuoteDistanceKm = null;
-    _fareQuoteDurationMin = null;
-    _fareRouteQuoteToken = null;
+    if (!mounted) return;
+    final request = ++_quoteRequest;
+    _quoteInFlight = true;
+    _quoteCompletion = Completer<void>();
+    setState(() {
+      if (!background) {
+        _serverFareQuotes.clear();
+        _fareQuoteDistanceKm = null;
+        _fareQuoteDurationMin = null;
+        _fareRouteQuoteToken = null;
+        polylines.clear();
+        isCalculatingRoute = true;
+      }
+    });
     try {
       final response = await EstimateFareCall.call(
         pickupLat: pickupLat,
@@ -400,7 +319,10 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
         dropLng: dropLng,
         token: appState.accessToken,
       );
-      if (!response.succeeded) {
+      if (!mounted || request != _quoteRequest ||
+          appState.pickupLatitude != pickupLat || appState.pickupLongitude != pickupLng ||
+          appState.dropLatitude != dropLat || appState.dropLongitude != dropLng ||
+          !response.succeeded) {
         return;
       }
 
@@ -417,12 +339,14 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
           nextQuotes[id] = fare;
         }
       }
+      if (nextQuotes.isEmpty) return;
 
       _serverFareQuotes
         ..clear()
         ..addAll(nextQuotes);
       _fareRouteQuoteToken =
           EstimateFareCall.routeQuoteToken(response.jsonBody);
+      _lastFareRefresh = DateTime.now();
 
       // The estimate endpoint returns canonical route metrics at data-level.
       // Prefer these over the client Directions result so the booking header,
@@ -433,6 +357,13 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       _fareQuoteDurationMin = _asInt(
         getJsonField(response.jsonBody, r'$.data.duration_min'),
       );
+      final encodedRoute = getJsonField(
+        response.jsonBody,
+        r'$.data.route_polyline',
+      )?.toString();
+      final canonicalRoutePoints = encodedRoute == null || encodedRoute.isEmpty
+          ? const <LatLng>[]
+          : _decodePolyline(encodedRoute);
 
       // Keep compatibility with older TEST/LIVE backends that only included
       // route metrics on each per-vehicle quote.
@@ -443,9 +374,33 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
         _fareQuoteDistanceKm ??= _asDouble(route['distance_km']);
         _fareQuoteDurationMin ??= _asInt(route['duration_min']);
       }
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() {
+          if (canonicalRoutePoints.isNotEmpty) {
+            polylines
+              ..clear()
+              ..add(Polyline(
+                polylineId: const PolylineId('route'),
+                points: canonicalRoutePoints,
+                color: Colors.orange,
+                width: 4,
+                geodesic: true,
+              ));
+          }
+        });
+        if (canonicalRoutePoints.isNotEmpty && mapController != null) {
+          _animateCameraToBounds(canonicalRoutePoints);
+        }
+      }
     } catch (e) {
       debugPrint('Fare quote request failed: $e');
+    } finally {
+      _quoteInFlight = false;
+      _quoteCompletion?.complete();
+      _quoteCompletion = null;
+      if (mounted && request == _quoteRequest) {
+        setState(() => isCalculatingRoute = false);
+      }
     }
   }
 
@@ -602,19 +557,6 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     }).toList();
   }
 
-  // Haversine Fallback
-  double calculateDistance(double lat1, double lon1, double lat2, double lon2) {
-    const double earthRadius = 6371;
-    double dLat = (lat2 - lat1) * (3.141592653589793 / 180);
-    double dLon = (lon2 - lon1) * (3.141592653589793 / 180);
-    double a = sin(dLat / 2) * sin(dLat / 2) +
-        cos(lat1 * (3.141592653589793 / 180)) *
-            cos(lat2 * (3.141592653589793 / 180)) *
-            sin(dLon / 2) *
-            sin(dLon / 2);
-    return earthRadius * 2 * asin(sqrt(a));
-  }
-
   static String _formatDistance(double? km) {
     if (km == null) return '--';
     return km < 1 ? '${(km * 1000).round()}m' : '${km.toStringAsFixed(1)}Km';
@@ -686,7 +628,20 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     setState(() => isLoadingRide = true);
 
     try {
+      final displayedFare = _serverFareQuotes[selectedVehicleType!];
+      if (_quoteInFlight) await _quoteCompletion?.future;
+      if (_lastFareRefresh == null ||
+          DateTime.now().difference(_lastFareRefresh!) > const Duration(seconds: 45)) {
+        await _loadServerFareQuotes(background: true);
+      }
+      if (!mounted) return;
       final rawFare = _serverFareQuotes[selectedVehicleType!];
+      // A changed fare must be visible before the rider confirms it.
+      if (displayedFare != null && rawFare != null &&
+          (displayedFare - appState.discountAmount).round() !=
+              (rawFare - appState.discountAmount).round()) {
+        return;
+      }
       if (rawFare == null) {
         await _loadServerFareQuotes();
         if (mounted) {
@@ -923,10 +878,20 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     }
   }
 
-  Future<void> _createRideAndNavigate(int finalFare, int coinsToUse) async {
+  Future<void> _createRideAndNavigate(int finalFare, int coinsToUse,
+      {bool retryExpiredQuote = true}) async {
     final appState = FFAppState();
     final String vehicleTypeToUse =
-        _pendingVehicleType ?? selectedVehicleType ?? '1';
+        _pendingVehicleType ?? selectedVehicleType ?? '';
+    final selectedAdminVehicleId = int.tryParse(vehicleTypeToUse);
+    if (selectedAdminVehicleId == null || selectedAdminVehicleId <= 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Please select a vehicle category again.'),
+        ));
+      }
+      return;
+    }
 
     final createRideRes = await CreateRideCall.call(
       token: appState.accessToken,
@@ -937,7 +902,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       pickupLongitude: appState.pickupLongitude,
       dropLatitude: appState.dropLatitude,
       dropLongitude: appState.dropLongitude,
-      adminVehicleId: int.tryParse(vehicleTypeToUse) ?? 1,
+      adminVehicleId: selectedAdminVehicleId,
       estimatedFare: finalFare.toString(),
       paymentType: selectedPaymentMethod.toLowerCase(),
       coinsToUse: coinsToUse > 0 ? coinsToUse : null,
@@ -962,16 +927,36 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
           queryParameters: {
             'rideId': rideId,
             'totalDistanceKm':
-                (_fareQuoteDistanceKm ?? googleDistanceKm)?.toString(),
+                _fareQuoteDistanceKm?.toString(),
             'totalDuration': _fareQuoteDurationMin != null
                 ? '$_fareQuoteDurationMin min'
-                : googleDuration,
+                : null,
           },
         );
       }
       print('✅ Ride Created: $rideId');
       print('💳 Payment Method: ${selectedPaymentMethod.toLowerCase()}');
     } else {
+      final message = getJsonField(createRideRes.jsonBody, r'$.message')
+          ?.toString() ?? '';
+      if (retryExpiredQuote && (message.toLowerCase().contains('fare estimate expired') ||
+          message.toLowerCase().contains('route estimate is no longer valid'))) {
+        final previousRefresh = _lastFareRefresh;
+        await _loadServerFareQuotes(background: true);
+        if (!mounted) return;
+        if (_lastFareRefresh != previousRefresh) {
+          final refreshedFare = _serverFareQuotes[vehicleTypeToUse];
+          final refreshedTotal = refreshedFare == null ? null :
+              (refreshedFare - appState.discountAmount).round().clamp(0, 999999);
+          if (refreshedTotal == finalFare) {
+            await _createRideAndNavigate(finalFare, coinsToUse, retryExpiredQuote: false);
+          } else {
+            setState(() => isLoadingRide = false);
+          }
+          return;
+        }
+      }
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(getJsonField(createRideRes.jsonBody, r'$.message') ??
             'Booking failed'),
@@ -1004,7 +989,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
     final appState = context.watch<FFAppState>();
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final currentDistance = _fareQuoteDistanceKm ?? googleDistanceKm ?? 0.0;
+    final currentDistance = _fareQuoteDistanceKm;
 
     return Scaffold(
       key: scaffoldKey,
@@ -1124,7 +1109,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
                               const SizedBox(width: 6),
                               Flexible(
                                 child: Text(
-                                  '${_formatDistance(currentDistance)} · ${_fareQuoteDurationMin != null ? "$_fareQuoteDurationMin min" : (googleDuration ?? (isCalculatingRoute ? "Route…" : "—"))}',
+                                  '${_formatDistance(currentDistance)} · ${_fareQuoteDurationMin != null ? "$_fareQuoteDurationMin min" : (isCalculatingRoute ? "Route…" : "—")}',
                                   style: GoogleFonts.inter(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w600,
@@ -1354,9 +1339,8 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
   Widget _buildVehicleCard(dynamic data, FFAppState appState, ThemeData theme) {
     final pricing = getJsonField(data, r'''$.pricing''');
     final String vehicleId =
-        getJsonField(data, r'''$.pricing.vehicle_id''')?.toString() ??
-            getJsonField(data, r'''$.id''')?.toString() ??
-            '1';
+        getJsonField(data, r'''$.id''')?.toString() ??
+            getJsonField(data, r'''$.pricing.vehicle_id''')?.toString() ?? '';
     final String name =
         getJsonField(data, r'''$.vehicle_name''')?.toString() ?? 'Ride';
 
@@ -1413,6 +1397,7 @@ class _AvaliableOptionsWidgetState extends State<AvaliableOptionsWidget>
       padding: const EdgeInsets.only(bottom: 12),
       child: InkWell(
         onTap: () {
+          if ((int.tryParse(vehicleId) ?? 0) <= 0) return;
           setState(() {
             selectedVehicleType = vehicleId;
             _coinsToUse = 0;

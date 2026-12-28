@@ -1,12 +1,15 @@
+import '/services/hyderabad_places_client.dart';
 import '/backend/api_requests/api_calls.dart';
 import '/flutter_flow/flutter_flow_google_map.dart'
     show GoogleMapStyle, googleMapStyleStrings;
 import '/flutter_flow/flutter_flow_util.dart' hide LatLng;
 import '/index.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:geocoding/geocoding.dart' as geocoding;
 import 'package:http/http.dart' as http;
 import 'dart:async';
 import 'plan_your_ride_model.dart';
@@ -37,6 +40,10 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
   // Map State
   GoogleMapController? mapController;
   Set<Marker> markers = {};
+  Set<Polygon> serviceAreaPolygons = {};
+  Set<Circle> serviceAreaCircles = {};
+  List<Map<String, dynamic>> _serviceZones = [];
+  bool _serviceAreaReady = false;
   LatLng? pickupLocation;
   LatLng? dropLocation;
 
@@ -47,6 +54,10 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
   bool showDropDropdown = false;
   bool isSearching = false;
   Timer? _searchDebounce;
+  int _searchRevision = 0;
+  String _searchQuery = '';
+  bool _placeSearchUnavailable = false;
+  Future<List<Map<String, dynamic>>>? _localPlaces;
 
   // Default Location (from AppConfig)
   LatLng get _defaultCenter =>
@@ -56,6 +67,7 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
 
   List<Map<String, dynamic>> dynamicRecentSearchList = [];
   bool isLoadingSavedAddresses = false;
+  bool _clearingLocations = false;
 
   @override
   void initState() {
@@ -70,9 +82,82 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
 
     currentLocation = _defaultCenter;
     _model = createModel(context, () => PlanYourRideModel());
-    _initializeLocation();
-    _fetchDynamicRecentData();
+    _loadServiceArea().then((_) {
+      if (!mounted) return;
+      if (_serviceAreaReady) _initializeLocation();
+      _fetchDynamicRecentData();
+    });
   }
+
+  // Approximate operating area for the rider app. Coordinates are latitude, longitude.
+  static const _hyderabadBoundary = <Map<String, double>>[
+    {'lat': 17.59, 'lng': 78.29},
+    {'lat': 17.60, 'lng': 78.52},
+    {'lat': 17.54, 'lng': 78.67},
+    {'lat': 17.37, 'lng': 78.73},
+    {'lat': 17.23, 'lng': 78.56},
+    {'lat': 17.19, 'lng': 78.42},
+    {'lat': 17.30, 'lng': 78.23},
+    {'lat': 17.46, 'lng': 78.20},
+  ];
+
+  double? _coordinate(dynamic value) {
+    final number = value is num ? value.toDouble() : double.tryParse('$value');
+    return number != null && number.isFinite ? number : null;
+  }
+
+  Future<void> _loadServiceArea() async {
+    final points = _hyderabadBoundary.map((p) => LatLng(p['lat']!, p['lng']!)).toList();
+    if (!mounted) return;
+    setState(() {
+      _serviceZones = [{'id': 'hyderabad', 'type': 'polygon', 'polygon': _hyderabadBoundary}];
+      serviceAreaPolygons = {Polygon(
+        polygonId: const PolygonId('hyderabad-boundary'),
+        points: points,
+        strokeColor: const Color(0xFFFF7B10),
+        strokeWidth: 3,
+        fillColor: const Color(0x22FF7B10),
+        consumeTapEvents: false,
+      )};
+      serviceAreaCircles = {};
+      _serviceAreaReady = true;
+    });
+  }
+
+  bool _isInsideServiceArea(LatLng point) {
+    if (!_serviceAreaReady) return false;
+    for (final zone in _serviceZones) {
+      if (zone['type'] == 'radius') {
+        final centerLat = (zone['center_lat'] as num).toDouble();
+        final centerLng = (zone['center_lng'] as num).toDouble();
+        final radiusMeters = (zone['radius_km'] as num).toDouble() * 1000;
+        if (Geolocator.distanceBetween(
+                point.latitude, point.longitude, centerLat, centerLng) <=
+            radiusMeters) return true;
+      } else if (zone['type'] == 'polygon') {
+        final raw = (zone['polygon'] as List? ?? []).whereType<Map>().toList();
+        if (raw.length < 3) continue;
+        var inside = false;
+        for (var i = 0, j = raw.length - 1; i < raw.length; j = i++) {
+          final yi = (raw[i]['lat'] as num).toDouble();
+          final xi = (raw[i]['lng'] as num).toDouble();
+          final yj = (raw[j]['lat'] as num).toDouble();
+          final xj = (raw[j]['lng'] as num).toDouble();
+          final crosses = (yi > point.latitude) != (yj > point.latitude) &&
+              point.longitude <
+                  (xj - xi) * (point.latitude - yi) / (yj - yi) + xi;
+          if (crosses) inside = !inside;
+        }
+        if (inside) return true;
+      }
+    }
+    return false;
+  }
+
+  void _showOutsideServiceArea() => _showSnackBar(
+        'Pickup and drop must be inside Hyderabad',
+        isError: true,
+      );
 
   Future<void> _fetchDynamicRecentData() async {
     setState(() => isLoadingSavedAddresses = true);
@@ -124,10 +209,79 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
       } catch (_) {}
     }
 
+    combined = combined.where((location) {
+      final lat = double.tryParse(location['lat']?.toString() ?? '');
+      final lng = double.tryParse(location['lng']?.toString() ?? '');
+      return lat != null &&
+          lng != null &&
+          _isInsideServiceArea(LatLng(lat, lng));
+    }).toList();
+
     setState(() {
       dynamicRecentSearchList = combined;
       isLoadingSavedAddresses = false;
     });
+  }
+
+  Future<void> _clearLocations() async {
+    if (_clearingLocations) return;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Clear locations'),
+        content: const Text(
+          'Choose what to clear. Saved addresses, including Home and Work, will be permanently removed from your account.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, 'recent'), child: const Text('Recent only')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, 'saved'), child: const Text('Saved only')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, 'all'), child: const Text('Clear all')),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return;
+    setState(() => _clearingLocations = true);
+    var failed = false;
+    try {
+      if (choice == 'recent' || choice == 'all') {
+        FFAppState().recentSearches = [];
+      }
+      if (choice == 'saved' || choice == 'all') {
+        final response = await GetSavedAddressesCall.call(
+          userId: FFAppState().userid,
+          token: FFAppState().accessToken,
+        );
+        if (response.statusCode != 404) {
+          if (!response.succeeded) throw Exception('Could not load saved addresses');
+          final addresses = getJsonField(response.jsonBody, r'''$.data''', true) as List;
+          for (final address in addresses) {
+            final id = int.tryParse(address['id']?.toString() ?? '');
+            if (id == null) {
+              failed = true;
+              continue;
+            }
+            try {
+              final result = await http.delete(
+                Uri.parse('${AppConfig.baseApiUrl}/api/saved-addresses/$id'),
+                headers: {'Authorization': 'Bearer ${FFAppState().accessToken}'},
+              ).timeout(const Duration(seconds: 10));
+              if (result.statusCode != 200 && result.statusCode != 204) failed = true;
+            } catch (_) {
+              failed = true;
+            }
+          }
+        }
+      }
+    } catch (_) {
+      failed = true;
+    } finally {
+      if (mounted) {
+        setState(() => _clearingLocations = false);
+        await _fetchDynamicRecentData();
+        if (mounted && failed) _showSnackBar('Some saved locations could not be cleared. Please try again.', isError: true);
+      }
+    }
   }
 
   @override
@@ -160,10 +314,20 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
         Position position = await Geolocator.getCurrentPosition(
           locationSettings: locationSettings,
         );
+        final gpsLocation = LatLng(position.latitude, position.longitude);
+        if (!_isInsideServiceArea(gpsLocation)) {
+          if (mounted && _isInsideServiceArea(_defaultCenter)) {
+            setState(() {
+              pickupLocation = _defaultCenter;
+              _addPickupMarker(_defaultCenter);
+            });
+          }
+          return;
+        }
 
         if (mounted) {
           setState(() {
-            currentLocation = LatLng(position.latitude, position.longitude);
+            currentLocation = gpsLocation;
             pickupLocation = currentLocation;
             _addPickupMarker(currentLocation);
           });
@@ -179,7 +343,8 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
       if (mounted) {
         setState(() {
           pickupLocation = _defaultCenter;
-          _addPickupMarker(_defaultCenter);
+          if (_isInsideServiceArea(_defaultCenter))
+            _addPickupMarker(_defaultCenter);
         });
       }
     }
@@ -187,20 +352,42 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
 
   Future<void> _setCurrentLocationAsPickup() async {
     try {
-      // FIXED: Using LocationSettings instead of desiredAccuracy
-      const LocationSettings locationSettings = LocationSettings(
-        accuracy: LocationAccuracy.high,
-      );
-
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        _showSnackBar('Turn on location services to set pickup', isError: true);
+        return;
+      }
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        _showSnackBar('Location permission is required for pickup', isError: true);
+        return;
+      }
       Position position = await Geolocator.getCurrentPosition(
-        locationSettings: locationSettings,
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 15),
+        ),
       );
 
       LatLng latLng = LatLng(position.latitude, position.longitude);
+      if (!mounted) return;
+      if (!_isInsideServiceArea(latLng)) {
+        _showOutsideServiceArea();
+        return;
+      }
       _addPickupMarker(latLng);
 
       if (mounted) {
         setState(() {
+          currentLocation = latLng;
+          final coordinates = '${latLng.latitude}, ${latLng.longitude}';
+          _model.pickupController.text = coordinates;
+          FFAppState().pickuplocation = coordinates;
+          FFAppState().pickupLatitude = latLng.latitude;
+          FFAppState().pickupLongitude = latLng.longitude;
           pickupPredictions = [];
           showPickupDropdown = false;
         });
@@ -212,7 +399,7 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
         CameraUpdate.newLatLngZoom(latLng, 16),
       );
 
-      _showSnackBar('Current location set as pickup');
+      if (mounted) _showSnackBar('Current location set as pickup');
     } catch (e) {
       _showSnackBar('Unable to fetch current location', isError: true);
     }
@@ -264,106 +451,235 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
   // ---------------------------------------------------------------------------
 
   Future<void> _reverseGeocode(LatLng location, bool isPickup) async {
+    if (!_isInsideServiceArea(location)) {
+      _showOutsideServiceArea();
+      return;
+    }
+    String? address;
     try {
       final url =
           'https://maps.googleapis.com/maps/api/geocode/json?latlng=${location.latitude},${location.longitude}&key=${AppConfig.googleMapsApiKey}';
-      final response = await http.get(Uri.parse(url));
+      final response = await http.get(Uri.parse(url))
+          .timeout(const Duration(seconds: 4));
 
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body);
-        if (json['results'].isNotEmpty) {
-          String address = json['results'][0]['formatted_address'];
-          if (mounted) {
-            setState(() {
-              if (isPickup) {
-                _model.pickupController.text = address;
-                FFAppState().pickuplocation = address;
-                FFAppState().pickupLatitude = location.latitude;
-                FFAppState().pickupLongitude = location.longitude;
-              } else {
-                _model.dropController.text = address;
-                FFAppState().droplocation = address;
-                FFAppState().dropLatitude = location.latitude;
-                FFAppState().dropLongitude = location.longitude;
-              }
-            });
-          }
+        if (json['results'] is List && json['results'].isNotEmpty) {
+          address = json['results'][0]['formatted_address']?.toString();
         }
       }
     } catch (e) {
       debugPrint('Reverse geocode error: $e');
     }
-  }
-
-  Future<void> _searchPlaces(String input, bool isPickup) async {
-    _searchDebounce?.cancel();
-    _searchDebounce = Timer(const Duration(milliseconds: 300), () async {
-      if (input.isEmpty) {
-        if (mounted) {
-          setState(() {
-            if (isPickup) {
-              pickupPredictions = [];
-              showPickupDropdown = false;
-            } else {
-              dropPredictions = [];
-              showDropDropdown = false;
-            }
-            isSearching = false;
-          });
-        }
-        return;
-      }
-
-      if (mounted) setState(() => isSearching = true);
-
+    if (address == null || address.trim().isEmpty) {
       try {
-        final url =
-            'https://maps.googleapis.com/maps/api/place/autocomplete/json?input=$input&key=${AppConfig.googleMapsApiKey}&components=country:in&radius=50000';
-        final response = await http.get(Uri.parse(url));
-
-        if (response.statusCode == 200) {
-          final json = jsonDecode(response.body);
-          List<PlacePrediction> predictions = [];
-
-          if (json['predictions'] != null) {
-            for (var p in json['predictions']) {
-              predictions.add(PlacePrediction(
-                placeId: p['place_id'],
-                mainText: p['structured_formatting']['main_text'] ?? '',
-                secondaryText:
-                    p['structured_formatting']['secondary_text'] ?? '',
-                fullDescription: p['description'] ?? '',
-              ));
-            }
-          }
-
-          if (mounted) {
-            setState(() {
-              if (isPickup) {
-                pickupPredictions = predictions;
-                showPickupDropdown = predictions.isNotEmpty;
-              } else {
-                dropPredictions = predictions;
-                showDropDropdown = predictions.isNotEmpty;
-              }
-              isSearching = false;
-            });
-          }
+        final places = await geocoding.placemarkFromCoordinates(
+          location.latitude, location.longitude,
+        ).timeout(const Duration(seconds: 4));
+        if (places.isNotEmpty) {
+          final p = places.first;
+          address = [p.street, p.subLocality, p.locality, p.postalCode]
+              .whereType<String>().where((s) => s.trim().isNotEmpty)
+              .toSet().join(', ');
         }
-      } catch (e) {
-        if (mounted) setState(() => isSearching = false);
+      } catch (_) {}
+    }
+    if (!mounted || (isPickup ? pickupLocation : dropLocation) != location) return;
+    final resolved = address != null && address.trim().isNotEmpty
+        ? address.trim()
+        : '${location.latitude}, ${location.longitude}';
+    setState(() {
+      if (isPickup) {
+        _model.pickupController.text = resolved;
+        FFAppState().pickuplocation = resolved;
+        FFAppState().pickupLatitude = location.latitude;
+        FFAppState().pickupLongitude = location.longitude;
+      } else {
+        _model.dropController.text = resolved;
+        FFAppState().droplocation = resolved;
+        FFAppState().dropLatitude = location.latitude;
+        FFAppState().dropLongitude = location.longitude;
       }
     });
   }
 
+  Future<List<Map<String, dynamic>>> _loadLocalPlaces() {
+    return _localPlaces ??= rootBundle
+        .loadString('assets/jsons/hyderabad_places.json')
+        .then((text) => (jsonDecode(text)['places'] as List)
+            .map((row) => Map<String, dynamic>.from(row as Map))
+            .toList());
+  }
+
+  String _searchKey(String value) =>
+      value.toLowerCase().replaceAll(RegExp(r'[^a-z0-9 \u0C00-\u0C7F]'), '').trim();
+
+  List<PlacePrediction> _localMatches(List<Map<String, dynamic>> places, String input) {
+    final query = _searchKey(input);
+    if (query.isEmpty) return [];
+    final matches = <PlacePrediction>[];
+    final seen = <String>{};
+    for (final place in places) {
+      final name = place['n'] as String;
+      final names = [name, ...(place['a'] as List).cast<String>()];
+      final match = names.any((n) {
+        final key = _searchKey(n);
+        return key.startsWith(query) ||
+            (query.length > 1 && key.split(' ').any((word) => word.startsWith(query)));
+      });
+      if (!match) continue;
+      final lat = _coordinate(place['lat']);
+      final lng = _coordinate(place['lng']);
+      if (lat == null || lng == null || !_isInsideServiceArea(LatLng(lat, lng))) continue;
+      final identity = _searchKey(name) + ':' + lat.toStringAsFixed(2) + ':' + lng.toStringAsFixed(2);
+      if (!seen.add(identity)) continue;
+      matches.add(PlacePrediction(
+        placeId: '', mainText: name, secondaryText: 'Hyderabad · GeoNames',
+        fullDescription: '$name, Hyderabad', latitude: lat, longitude: lng,
+      ));
+    }
+    return matches;
+  }
+
+  void _publishSearch(List<PlacePrediction> predictions, bool isPickup, int revision, bool searching) {
+    if (!mounted || revision != _searchRevision) return;
+    setState(() {
+      if (isPickup) {
+        pickupPredictions = predictions;
+        showPickupDropdown = predictions.isNotEmpty;
+      } else {
+        dropPredictions = predictions;
+        showDropDropdown = predictions.isNotEmpty;
+      }
+      isSearching = searching;
+    });
+  }
+
+  void _finishSearch(List<PlacePrediction> predictions, String query, bool isPickup, int revision, {bool unavailable = false}) {
+    if (!mounted || revision != _searchRevision) return;
+    _placeSearchUnavailable = unavailable && predictions.isEmpty;
+    _publishSearch(predictions, isPickup, revision, false);
+  }
+
+  Future<void> _searchPlaces(String input, bool isPickup) async {
+    _searchDebounce?.cancel();
+    final revision = ++_searchRevision;
+    final query = input.trim();
+    _searchQuery = query;
+    _placeSearchUnavailable = false;
+    if (query.isEmpty) {
+      _publishSearch([], isPickup, revision, false);
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 300), () async {
+      List<PlacePrediction> local = [];
+      try {
+        local = _localMatches(await _loadLocalPlaces(), query);
+      } catch (e) {
+        debugPrint('Local place search unavailable: $e');
+      }
+      if (!mounted || revision != _searchRevision) return;
+      _publishSearch(local, isPickup, revision, true);
+      try {
+        final url = Uri.parse(AppConfig.baseApiUrl + '/api/service-areas/hyderabad/places')
+            .replace(queryParameters: {'input': query});
+        final response = await HyderabadPlacesClient.get(url,
+            isCurrent: () => mounted && revision == _searchRevision);
+        if (response == null) return;
+        if (response.statusCode != 200) {
+          if (local.isEmpty && query.length >= 3) {
+            await _searchDeviceLocations(query, isPickup, revision);
+          } else {
+            _finishSearch(local, query, isPickup, revision, unavailable: true);
+          }
+          return;
+        }
+        final rows = (jsonDecode(response.body)['data']?['predictions'] as List?) ?? [];
+        final remote = <PlacePrediction>[];
+        for (final p in rows) {
+          if (!mounted || revision != _searchRevision) return;
+          double? lat = _coordinate(p['lat']);
+          double? lng = _coordinate(p['lng']);
+          if (lat == null || lng == null) {
+            try {
+              final details = await http.get(Uri.https('maps.googleapis.com',
+                '/maps/api/place/details/json', {
+                  'place_id': p['place_id'].toString(), 'fields': 'geometry',
+                  'key': AppConfig.googleMapsApiKey,
+                })).timeout(const Duration(seconds: 5));
+              final location = jsonDecode(details.body)['result']?['geometry']?['location'];
+              lat = _coordinate(location?['lat']);
+              lng = _coordinate(location?['lng']);
+            } catch (_) {
+              continue;
+            }
+          }
+          if (lat == null || lng == null || !_isInsideServiceArea(LatLng(lat, lng))) continue;
+          remote.add(PlacePrediction(
+            placeId: p['place_id'], mainText: p['main_text'] ?? '',
+            secondaryText: p['secondary_text'] ?? '', fullDescription: p['description'] ?? '',
+            latitude: lat, longitude: lng,
+          ));
+        }
+        final names = local.map((p) => _searchKey(p.mainText)).toSet();
+        _finishSearch([...local, ...remote.where((p) => names.add(_searchKey(p.mainText)))],
+            query, isPickup, revision);
+      } catch (e) {
+        if (local.isEmpty && query.length >= 3) {
+          await _searchDeviceLocations(query, isPickup, revision);
+        } else {
+          _finishSearch(local, query, isPickup, revision, unavailable: true);
+        }
+      }
+    });
+  }
+
+  Future<void> _searchDeviceLocations(String input, bool isPickup, int revision) async {
+    final predictions = <PlacePrediction>[];
+    try {
+      final locations = await geocoding.locationFromAddress('$input, Hyderabad, Telangana')
+          .timeout(const Duration(seconds: 8));
+      for (final location in locations.take(5)) {
+        if (!_isInsideServiceArea(LatLng(location.latitude, location.longitude))) continue;
+        final marks = await geocoding.placemarkFromCoordinates(location.latitude, location.longitude)
+            .timeout(const Duration(seconds: 5));
+        for (final mark in marks) {
+          final parts = [mark.name, mark.thoroughfare, mark.subLocality,
+            mark.locality, mark.subAdministrativeArea, mark.administrativeArea]
+              .whereType<String>().where((part) => part.trim().isNotEmpty).toList();
+          final query = _searchKey(input).replaceAll(' ', '');
+          if (query.isEmpty || !parts.any((part) => _searchKey(part).replaceAll(' ', '').contains(query))) continue;
+          final title = parts.first;
+          final address = parts.toSet().join(', ');
+          predictions.add(PlacePrediction(
+            placeId: '', mainText: title, secondaryText: address,
+            fullDescription: address, latitude: location.latitude, longitude: location.longitude,
+          ));
+          break;
+        }
+      }
+    } catch (e) {
+      debugPrint('Device place search unavailable: $e');
+    }
+    _finishSearch(predictions, input, isPickup, revision, unavailable: true);
+  }
+
   Future<void> _selectPlace(PlacePrediction prediction, bool isPickup) async {
+    _searchDebounce?.cancel();
+    ++_searchRevision;
+    _searchQuery = '';
     try {
       final url =
           'https://maps.googleapis.com/maps/api/place/details/json?place_id=${prediction.placeId}&key=${AppConfig.googleMapsApiKey}';
-      final response = await http.get(Uri.parse(url));
+      final response = prediction.latitude == null ? await http.get(Uri.parse(url)) : null;
 
-      if (response.statusCode == 200) {
-        final json = jsonDecode(response.body);
+      if (response == null || response.statusCode == 200) {
+        final json = response == null ? {
+          'result': {
+            'geometry': {'location': {'lat': prediction.latitude, 'lng': prediction.longitude}},
+            'formatted_address': prediction.fullDescription,
+          },
+        } : jsonDecode(response.body);
         if (json['result'] != null) {
           final result = json['result'];
           final lat = result['geometry']['location']['lat'];
@@ -371,6 +687,10 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
           final address = result['formatted_address'];
 
           LatLng selectedLocation = LatLng(lat, lng);
+          if (!_isInsideServiceArea(selectedLocation)) {
+            _showOutsideServiceArea();
+            return;
+          }
 
           if (mounted) {
             setState(() {
@@ -394,6 +714,7 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
                 FFAppState().dropLongitude = lng;
               }
             });
+            FocusScope.of(context).unfocus();
 
             // Save to dynamic recent searches
             FFAppState().addToRecentSearches({
@@ -490,6 +811,10 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
       }
 
       final location = LatLng(lat, lng);
+      if (!_isInsideServiceArea(location)) {
+        _showOutsideServiceArea();
+        return;
+      }
 
       if (mounted) {
         setState(() {
@@ -523,9 +848,24 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
 
   void _confirmRide() {
     final app = FFAppState();
+    if (!_serviceAreaReady) {
+      _showSnackBar('Service boundary unavailable. Please retry.', isError: true);
+      _loadServiceArea();
+      return;
+    }
     if (app.pickuplocation.isEmpty || app.droplocation.isEmpty) {
       _showSnackBar('Please select both pickup and drop locations',
           isError: true);
+      return;
+    }
+    if (app.pickupLatitude == null ||
+        app.pickupLongitude == null ||
+        app.dropLatitude == null ||
+        app.dropLongitude == null ||
+        !_isInsideServiceArea(
+            LatLng(app.pickupLatitude!, app.pickupLongitude!)) ||
+        !_isInsideServiceArea(LatLng(app.dropLatitude!, app.dropLongitude!))) {
+      _showOutsideServiceArea();
       return;
     }
 
@@ -586,6 +926,10 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
               onMapCreated: (controller) => mapController = controller,
               onTap: (position) {
                 if (!isMapSelected) return;
+                if (!_isInsideServiceArea(position)) {
+                  _showOutsideServiceArea();
+                  return;
+                }
                 if (activeSelection == LocationSelection.pickup) {
                   _addPickupMarker(position);
                   _reverseGeocode(position, true);
@@ -599,6 +943,8 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
                 zoom: 15,
               ),
               markers: markers,
+              polygons: serviceAreaPolygons,
+              circles: serviceAreaCircles,
               myLocationEnabled: true,
               myLocationButtonEnabled: false,
               zoomControlsEnabled: false,
@@ -635,19 +981,28 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
                                 subtitle: p.secondaryText,
                                 onTap: () => _selectPlace(p, false),
                               ))
+                        else if (_searchQuery.isNotEmpty && !isSearching)
+                          Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Text(_placeSearchUnavailable
+                                ? 'Place search is temporarily unavailable. Try again or select on the map.'
+                                : 'No matching locations found in the Hyderabad booking area. Try another search or select on the map.'),
+                          )
                         else ...[
                           // Recent Locations Section
                           Padding(
                             padding: const EdgeInsets.fromLTRB(20, 24, 20, 12),
                             child: Row(
                               children: [
-                                Text(
-                                  'RECENT & SAVED LOCATIONS',
-                                  style: GoogleFonts.inter(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.grey[500],
-                                    letterSpacing: 1.2,
+                                Expanded(
+                                  child: Text(
+                                    'RECENT & SAVED LOCATIONS',
+                                    style: GoogleFonts.inter(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.grey[500],
+                                      letterSpacing: 1.2,
+                                    ),
                                   ),
                                 ),
                                 if (isLoadingSavedAddresses)
@@ -659,6 +1014,12 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
                                         child: CircularProgressIndicator(
                                             strokeWidth: 2)),
                                   ),
+                                TextButton(
+                                  onPressed: _clearingLocations || isLoadingSavedAddresses
+                                      ? null
+                                      : _clearLocations,
+                                  child: const Text('Clear'),
+                                ),
                               ],
                             ),
                           ),
@@ -683,6 +1044,10 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
                                 onTap: () {
                                   final latLng = LatLng(loc['lat'] as double,
                                       loc['lng'] as double);
+                                  if (!_isInsideServiceArea(latLng)) {
+                                    _showOutsideServiceArea();
+                                    return;
+                                  }
                                   if (activeSelection ==
                                       LocationSelection.pickup) {
                                     setState(() {
@@ -716,8 +1081,8 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
                                 },
                               )),
                         ],
-                        const SizedBox(
-                            height: 100), // Bottom padding for confirm button
+                        SizedBox(
+                            height: 100 + MediaQuery.viewPaddingOf(context).bottom),
                       ],
                     ),
                   ),
@@ -911,36 +1276,45 @@ class _PlanYourRideWidgetState extends State<PlanYourRideWidget> {
           ),
 
           // Bottom Confirmation Button
+          if (MediaQuery.viewInsetsOf(context).bottom == 0)
           Positioned(
-            bottom: 24,
+            bottom: 0,
             left: 16,
             right: 16,
-            child: Container(
-              height: 56,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                    colors: [Color(0xFFFF7B10), Color(0xFFE65100)]),
-                borderRadius: BorderRadius.circular(12),
-                boxShadow: [
-                  BoxShadow(
-                      color: const Color(0xFFFF7B10).withValues(alpha: 0.4),
-                      blurRadius: 12,
-                      offset: const Offset(0, 4)),
-                ],
-              ),
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  onTap: _confirmRide,
-                  borderRadius: BorderRadius.circular(12),
-                  child: Center(
-                    child: Text(
-                      'Confirm',
-                      style: GoogleFonts.inter(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.5),
+            child: SafeArea(
+              top: false,
+              left: false,
+              right: false,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: Container(
+                  height: 56,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                        colors: [Color(0xFFFF7B10), Color(0xFFE65100)]),
+                    borderRadius: BorderRadius.circular(12),
+                    boxShadow: [
+                      BoxShadow(
+                          color: const Color(0xFFFF7B10).withValues(alpha: 0.4),
+                          blurRadius: 12,
+                          offset: const Offset(0, 4)),
+                    ],
+                  ),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: _confirmRide,
+                      borderRadius: BorderRadius.circular(12),
+                      child: Center(
+                        child: Text(
+                          'Confirm',
+                          style: GoogleFonts.inter(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.5),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1135,11 +1509,15 @@ class PlacePrediction {
   final String mainText;
   final String secondaryText;
   final String fullDescription;
+  final double? latitude;
+  final double? longitude;
 
   PlacePrediction({
     required this.placeId,
     required this.mainText,
     required this.secondaryText,
     required this.fullDescription,
+    this.latitude,
+    this.longitude,
   });
 }
